@@ -1,6 +1,6 @@
 # Static File Serving & Byte-Range Downloads
 
-This guide explains how to serve static assets, configure in-memory LRU caching, and implement asynchronous file streaming with RFC 7233 Range support in Kale.
+This guide explains how to serve static assets, configure in-memory LRU caching, and implement asynchronous file streaming with RFC 9110 §14 byte-range support in Kale.
 
 The complete runnable code for this guide is located at [`examples/file_service.cpp`](../examples/file_service.cpp).
 
@@ -47,6 +47,8 @@ File serving in Kale is split across two core layers:
 | `static_files` | `#include "kale/http/static_files.h"` | `kale_http` | Router handler for filesystem trees with ETag and caching |
 | `FileCache` | `#include "kale/http/file_cache.h"` | `kale_http` | Coroutine-safe LRU cache avoiding cache stampedes |
 | `send_file` / `send_file_range` | `#include "kale/http/file_response.h"` | `kale_http` | Direct coroutine file streaming using non-blocking `coke::pread` |
+| Byte-range helpers | `#include "kale/http/range.h"` | `kale_http` | Zero-allocation `Range` / `If-Range` parsing, resolution, and response helpers |
+| `format_content_disposition` | `#include "kale/http/content_disposition.h"` | `kale_http` | RFC 6266 / RFC 5987 `Content-Disposition` builder |
 | `Context` | `#include "kale/core/context.h"` | `kale_core` | Core request/response context |
 
 ---
@@ -130,11 +132,13 @@ When you need custom routing logic, access control, or custom headers (such as `
 // Convenience headers (active):
 #include <kale/core.h>
 #include <kale/stream.h>
+#include <kale/http/content_disposition.h>
 
 // Precise headers (alternative; comment the convenience group before enabling):
 // #include "kale/core/context.h"
 // #include "kale/core/http_server.h"
 // #include "kale/http/file_response.h"
+// #include "kale/http/content_disposition.h"
 
 void register_download_route(kale::HttpServer &server, const std::string &files_dir) {
     server.GET("/download/:filename", [files_dir](kale::Context &ctx) -> coke::Task<void> {
@@ -153,7 +157,9 @@ void register_download_route(kale::HttpServer &server, const std::string &files_
             co_return;
         }
 
-        ctx.set_header("Content-Disposition", "attachment; filename=\"" + std::string(filename) + "\"");
+        ctx.set_header("Content-Disposition",
+                       kale::format_content_disposition(
+                           kale::ContentDispositionType::Attachment, filename));
 
         if (ctx.has_header("Range")) {
             co_await kale::send_file_range(ctx, target.string(), ctx.header("Range"));
@@ -169,6 +175,27 @@ void register_download_route(kale::HttpServer &server, const std::string &files_
 - **Full File Request (`send_file`)**: Returns `200 OK` with `Content-Type`, `Content-Length`, and streamed body blocks.
 - **Valid Byte Range (`send_file_range`)**: When `Range: bytes=0-20` is sent, returns `206 Partial Content`, `Content-Range: bytes 0-20/357`, and transmits exactly 21 bytes.
 - **Unsatisfiable Range**: If the requested offset exceeds the file length (e.g. `bytes=5000-6000`), returns `416 Range Not Satisfiable` with `Content-Range: bytes */357`.
+- **Case-insensitive unit**: `Range: BYTES=0-20` is accepted (RFC 9110 §14.1).
+- **Multi-range requests** (`bytes=0-1,3-4`) are not encoded as `multipart/byteranges`; the `Range` header is ignored and the full `200 OK` response is served, as permitted by RFC 9110 §14.2.
+- **Oversized offsets** saturate instead of wrapping: `bytes=0-18446744073709551615` clamps to the end of the file.
+- **`If-Range`** is honored only for a strong entity-tag match or an `HTTP-date` that is not earlier than `Last-Modified`; a mismatch (or a weak validator) causes the full `200 OK` response.
+
+### Range Helper API
+
+For custom storage backends or manual response construction, `kale/http/range.h` exposes the same zero-allocation parsing used by `static_files` and `send_file_range`:
+
+```cpp
+#include "kale/http/range.h"
+
+kale::ResolvedByteRange range = kale::parse_byte_range(header_value, total_size);
+if (range.status == kale::ByteRangeResolveStatus::Satisfiable) {
+    kale::apply_partial_content_headers(ctx, range); // 206 + Content-Range + Content-Length
+} else if (range.status == kale::ByteRangeResolveStatus::Unsatisfiable) {
+    kale::reply_range_not_satisfiable(ctx, total_size); // 416 + Content-Range: bytes */N
+}
+```
+
+The two-stage API (`parse_byte_range_spec` followed by `resolve_byte_range`) lets callers cache the syntactic parse while resolving against the actual representation size. `evaluate_if_range` evaluates `If-Range` independently, and `format_content_range` / `format_unsatisfiable_content_range` build header values directly.
 
 ---
 
@@ -208,7 +235,7 @@ ETag: "165-..."
 Server: Kale
 ```
 
-### 3. Requesting a Byte Range (RFC 7233)
+### 3. Requesting a Byte Range (RFC 9110 §14)
 
 ```bash
 curl -i -H "Range: bytes=0-25" http://127.0.0.1:8080/download/hello.txt

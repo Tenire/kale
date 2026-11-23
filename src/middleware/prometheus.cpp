@@ -102,6 +102,10 @@ void PrometheusRegistry::observe(std::string_view method, std::string_view route
         ? std::numeric_limits<double>::max() : value->sum + seconds;
 }
 
+void PrometheusRegistry::observe(std::string_view method, std::string_view route, HttpStatus status, double seconds) {
+    observe(method, route, to_status_code(status), seconds);
+}
+
 std::vector<HttpMetricSample> PrometheusRegistry::snapshot() const {
     const std::lock_guard lock(impl_->mutex);
     std::vector<HttpMetricSample> result;

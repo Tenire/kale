@@ -23,6 +23,7 @@ This documentation serves as a practical, task-oriented manual organized by capa
 
 ### Files & Streaming
 - **[Static File Serving](files.md)**: Static asset delivery, in-memory `FileCache`, MIME type resolution, and HTTP Range requests (RFC 7233 partial content).
+- **[Content-Disposition Downloads](content-disposition.md)**: RFC 6266/RFC 5987 header formatting for inline and attachment responses, including UTF-8 filenames and injection-safe ASCII fallbacks.
 - **[Multipart File Uploads](uploads.md)**: Handling single and multi-file multipart uploads, asynchronous disk writes, destination directory controls, and request payload limits.
 - **[Resumable Uploads](resumable-upload.md)**: Chunked upload coordinator, session state tracking (initialize, append offset chunks, query status, complete, abort), and EVP SHA-256 integrity verification.
 - **[Server-Sent Events & Streaming](streaming.md)**: Coroutine-driven event feeds (SSE) via `kale::SseEmitter` using dedicated per-subscriber queues, client disconnect teardown, and HTTP chunked transfer encoding.

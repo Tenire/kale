@@ -15,6 +15,7 @@
 #include "kale/core/http_server.h"
 #include "kale/core/http_util.h"
 #include "kale/http/json_reader.h"
+#include "kale/http/range.h"
 #include "kale/http/validator.h"
 #include "kale/middleware/error_handler.h"
 #include "kale/middleware/request_id.h"
@@ -425,6 +426,42 @@ TEST_CASE("Throwing from ErrorPolicy::on_error is isolated and preserves HTTP er
     auto res = server.request("/oops");
     CHECK(res.status == 400);
     CHECK(res.body.find("BAD_PAYLOAD") != std::string::npos);
+}
+
+TEST_CASE("Range Not Satisfiable preserves Content-Range through ErrorFormatter and ErrorPolicy") {
+    int observed_status = 0;
+    std::string observed_error_code;
+
+    kale::HttpServerParams params;
+    params.set_error_formatter(kale::standard_json_error_formatter);
+    kale::ErrorPolicy policy;
+    policy.on_error = [&](const kale::Context &, const kale::ErrorEvent &ev) {
+        observed_status = ev.status_code;
+        observed_error_code = std::string(ev.error_code);
+    };
+    params.set_error_policy(policy);
+
+    FeatureErrorServer server(params);
+    server->GET("/error/range", [](kale::Context &) {
+        throw kale::HttpError::range_not_satisfiable(357);
+    });
+    server->GET("/error/range-helper", [](kale::Context &ctx) {
+        kale::reply_range_not_satisfiable(ctx, 100);
+    });
+    server.start();
+
+    auto thrown = server.request("/error/range");
+    CHECK_EQ(thrown.status, 416);
+    CHECK_EQ(thrown.header("Content-Range"), "bytes */357");
+    CHECK_EQ(thrown.header("Content-Length"), std::to_string(thrown.body.size()));
+    CHECK(thrown.body.find("RANGE_NOT_SATISFIABLE") != std::string::npos);
+    CHECK_EQ(observed_status, 416);
+    CHECK_EQ(observed_error_code, "RANGE_NOT_SATISFIABLE");
+
+    auto replied = server.request("/error/range-helper");
+    CHECK_EQ(replied.status, 416);
+    CHECK_EQ(replied.header("Content-Range"), "bytes */100");
+    CHECK(replied.body.find("RANGE_NOT_SATISFIABLE") != std::string::npos);
 }
 
 TEST_CASE("Pre-route path traversal 403 invokes server ErrorPolicy::on_error") {

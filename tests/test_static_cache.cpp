@@ -272,6 +272,34 @@ TEST_CASE("StaticFiles: RFC 7233 Byte Range requests and If-Range validation") {
         CHECK_EQ(res.header("Content-Length"), std::to_string(alphabet.size() - 10));
     }
 
+    SUBCASE("Range unit is matched case-insensitively") {
+        auto res = srv.get("/static/alphabet.txt", {{"Range", "BYTES=10-14"}});
+        CHECK_EQ(res.status, 206);
+        CHECK_EQ(res.body, alphabet.substr(10, 5));
+        CHECK_EQ(res.header("Content-Range"), "bytes 10-14/" + std::to_string(alphabet.size()));
+    }
+
+    SUBCASE("Multi-range falls back to 200 OK per RFC 9110 §14.2") {
+        auto res = srv.get("/static/alphabet.txt", {{"Range", "bytes=0-1,3-4"}});
+        CHECK_EQ(res.status, 200);
+        CHECK_EQ(res.body, alphabet);
+        CHECK(res.header("Content-Range").empty());
+        CHECK_EQ(res.header("Content-Length"), std::to_string(alphabet.size()));
+    }
+
+    SUBCASE("Oversized suffix length clamps to the whole body") {
+        auto res = srv.get("/static/alphabet.txt", {{"Range", "bytes=-99999999999999999999999999"}});
+        CHECK_EQ(res.status, 206);
+        CHECK_EQ(res.body, alphabet);
+        CHECK_EQ(res.header("Content-Length"), std::to_string(alphabet.size()));
+    }
+
+    SUBCASE("Malformed If-Range value ignores Range and returns 200 OK") {
+        auto res = srv.get("/static/alphabet.txt", {{"Range", "bytes=0-4"}, {"If-Range", "\""}});
+        CHECK_EQ(res.status, 200);
+        CHECK_EQ(res.body, alphabet);
+    }
+
     SUBCASE("Unsatisfiable range: bytes=100-200") {
         auto res = srv.get("/static/alphabet.txt", {{"Range", "bytes=100-200"}});
         CHECK_EQ(res.status, 416);

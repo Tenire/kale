@@ -1,6 +1,8 @@
 #include "kale/http/file_response.h"
 #include "kale/core/error_response.h"
 #include "kale/core/http_error.h"
+#include "kale/core/http_status.h"
+#include "kale/http/range.h"
 
 #include "kale/core/context.h"
 #include "coke/fileio.h"
@@ -12,7 +14,6 @@
 #include <array>
 #include <cerrno>
 #include <fcntl.h>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -27,24 +28,6 @@ struct OpenedFile {
     int error{0};
     size_t size{0};
 };
-
-std::string_view trim_range(std::string_view input) {
-    while (!input.empty() && (input.front() == ' ' || input.front() == '\t')) input.remove_prefix(1);
-    while (!input.empty() && (input.back() == ' ' || input.back() == '\t')) input.remove_suffix(1);
-    return input;
-}
-
-bool decimal(std::string_view text, size_t &value) {
-    if (text.empty()) return false;
-    value = 0;
-    for (char c : text) {
-        if (c < '0' || c > '9') return false;
-        size_t digit = static_cast<size_t>(c - '0');
-        if (value > (std::numeric_limits<size_t>::max() - digit) / 10) value = std::numeric_limits<size_t>::max();
-        else value = value * 10 + digit;
-    }
-    return true;
-}
 
 coke::Task<int> send_file_impl(Context &ctx, std::string filename, size_t start, size_t end,
                                std::string range_spec, bool parse_range) {
@@ -78,33 +61,22 @@ coke::Task<int> send_file_impl(Context &ctx, std::string filename, size_t start,
     FileDescriptor fd(opened.fd);
     const size_t size = opened.size;
     bool partial = start != 0 || end != static_cast<size_t>(-1);
-    bool valid = true;
     end = std::min(end, size);
-    std::string_view range = trim_range(range_spec);
 
-    if (parse_range && ctx.method() == HttpMethod::GET && range.starts_with("bytes=")) {
-        partial = true;
-        auto spec = range.substr(6);
-        const auto dash = spec.find('-');
-        valid = dash != std::string_view::npos && spec.find(',') == std::string_view::npos;
-        if (valid) {
-            auto first = spec.substr(0, dash), last = spec.substr(dash + 1);
-            size_t value = 0;
-            if (first.empty()) {
-                valid = decimal(last, value) && value != 0;
-                start = size - std::min(value, size);
-                end = size;
-            } else {
-                valid = decimal(first, start);
-                if (last.empty()) end = size;
-                else {
-                    valid = valid && decimal(last, value) && value >= start;
-                    end = value >= size ? size : value + 1;
-                }
-            }
+    ResolvedByteRange resolved_range;
+    bool unsatisfiable = false;
+    if (parse_range && ctx.method() == HttpMethod::GET) {
+        resolved_range = parse_byte_range(range_spec, size);
+        if (resolved_range.status == ByteRangeResolveStatus::Satisfiable) {
+            partial = true;
+            start = static_cast<size_t>(resolved_range.start);
+            end = static_cast<size_t>(resolved_range.end + 1);
+        } else if (resolved_range.status == ByteRangeResolveStatus::Unsatisfiable) {
+            unsatisfiable = true;
         }
     }
 
+    bool valid = !unsatisfiable;
     if (partial && (size == 0 || start >= size || end <= start)) valid = false;
     ctx.raw_resp().clear_output_body();
     ctx.erase_resp_header("Content-Encoding");
@@ -113,7 +85,7 @@ coke::Task<int> send_file_impl(Context &ctx, std::string filename, size_t start,
 
     if (!valid) {
         ctx.set_status(HttpStatus::RangeNotSatisfiable);
-        ctx.set_header("Content-Range", "bytes */" + std::to_string(size));
+        ctx.set_header("Content-Range", format_unsatisfiable_content_range(size));
         ctx.set_header("Content-Length", "0");
         co_await fd.close();
         co_return -ERANGE;
@@ -124,7 +96,7 @@ coke::Task<int> send_file_impl(Context &ctx, std::string filename, size_t start,
     ctx.set_header("Accept-Ranges", "bytes");
     ctx.set_header("Content-Length", std::to_string(length));
     ctx.set_content_type(get_mime_type(filename));
-    if (partial) ctx.set_header("Content-Range", "bytes " + std::to_string(start) + "-" + std::to_string(end - 1) + "/" + std::to_string(size));
+    if (partial) ctx.set_header("Content-Range", format_content_range(start, end - 1, size));
 
     if (ctx.method() == HttpMethod::HEAD || length == 0) {
         co_await fd.close();

@@ -282,14 +282,14 @@ std::string_view Context::header_view(std::string_view key) const noexcept {
     return {static_cast<const char *>(h.value), h.value_len};
 }
 
-std::string Context::header(std::string_view key) const {
-    if (key.empty()) return "";
+std::optional<std::string> Context::find_header_value(std::string_view key) const {
+    if (key.empty()) return std::nullopt;
     protocol::HttpMessageHeader h;
     h.name = key.data();
     h.name_len = key.size();
     protocol::HttpHeaderCursor cursor(&raw_req());
     if (!cursor.find(&h)) {
-        return "";
+        return std::nullopt;
     }
     protocol::HttpMessageHeader h_next = h;
     if (!cursor.find(&h_next)) {
@@ -303,6 +303,11 @@ std::string Context::header(std::string_view key) const {
         result.append(static_cast<const char*>(h_next.value), h_next.value_len);
     } while (cursor.find(&h_next));
     return result;
+}
+
+std::string Context::header(std::string_view key) const {
+    std::optional<std::string> found = find_header_value(key);
+    return found ? std::move(*found) : std::string{};
 }
 
 std::map<std::string, std::string, CaseInsensitiveLess> Context::headers() const {
@@ -376,31 +381,30 @@ void Context::headers(std::span<const std::string_view> keys, std::span<std::str
     }
 }
 
-bool Context::has_param(std::string_view key) const noexcept {
+bool Context::find_param_view(std::string_view key, std::string_view &out) const noexcept {
     for (const auto &[k, v] : route_params_) {
         if (k == key) {
+            out = v;
             return true;
         }
     }
     return false;
 }
 
+bool Context::has_param(std::string_view key) const noexcept {
+    std::string_view ignored{};
+    return find_param_view(key, ignored);
+}
+
 std::string_view Context::param(std::string_view key) const noexcept {
-    for (const auto &[k, v] : route_params_) {
-        if (k == key) {
-            return v;
-        }
-    }
-    return "";
+    std::string_view value{};
+    find_param_view(key, value);
+    return value;
 }
 
 std::string_view Context::default_param(std::string_view key, std::string_view default_val) const noexcept {
-    for (const auto &[k, v] : route_params_) {
-        if (k == key) {
-            return v;
-        }
-    }
-    return default_val;
+    std::string_view value{};
+    return find_param_view(key, value) ? value : default_val;
 }
 
 bool Context::has_query(std::string_view key) const noexcept {
@@ -428,10 +432,10 @@ std::string Context::query(std::string_view key) const {
     return default_query(key, std::string_view{});
 }
 
-std::string Context::default_query(std::string_view key, std::string_view default_val) const {
-    if (key.empty()) return std::string(default_val);
+std::optional<std::string> Context::find_query_value(std::string_view key) const {
+    if (key.empty()) return std::nullopt;
     const size_t qpos = raw_uri_.find('?');
-    if (qpos == std::string_view::npos) return std::string(default_val);
+    if (qpos == std::string_view::npos) return std::nullopt;
     std::string_view q = raw_uri_.substr(qpos + 1);
     while (!q.empty()) {
         size_t amp = q.find('&');
@@ -447,29 +451,17 @@ std::string Context::default_query(std::string_view key, std::string_view defaul
         if (amp == std::string_view::npos) break;
         q.remove_prefix(amp + 1);
     }
-    return std::string(default_val);
+    return std::nullopt;
+}
+
+std::string Context::default_query(std::string_view key, std::string_view default_val) const {
+    std::optional<std::string> found = find_query_value(key);
+    return found ? std::move(*found) : std::string(default_val);
 }
 
 std::string Context::default_query(std::string_view key, std::string &&default_val) const {
-    if (key.empty()) return std::move(default_val);
-    const size_t qpos = raw_uri_.find('?');
-    if (qpos == std::string_view::npos) return std::move(default_val);
-    std::string_view q = raw_uri_.substr(qpos + 1);
-    while (!q.empty()) {
-        size_t amp = q.find('&');
-        std::string_view field = (amp != std::string_view::npos) ? q.substr(0, amp) : q;
-        if (!field.empty()) {
-            size_t eq = field.find('=');
-            std::string_view raw_k = (eq != std::string_view::npos) ? field.substr(0, eq) : field;
-            if (!raw_k.empty() && url_decode_matches(raw_k, key)) {
-                std::string_view raw_v = (eq != std::string_view::npos) ? field.substr(eq + 1) : std::string_view{};
-                return url_decode(raw_v);
-            }
-        }
-        if (amp == std::string_view::npos) break;
-        q.remove_prefix(amp + 1);
-    }
-    return std::move(default_val);
+    std::optional<std::string> found = find_query_value(key);
+    return found ? std::move(*found) : std::move(default_val);
 }
 
 std::map<std::string, std::string, std::less<>> Context::query_params() const {
@@ -891,6 +883,10 @@ Context &Context::redirect(std::string location, int status) {
     set_status(status);
     set_header("Location", location);
     return *this;
+}
+
+Context &Context::redirect(std::string location, HttpStatus status) {
+    return redirect(std::move(location), to_status_code(status));
 }
 
 size_t Context::resp_body_size() const noexcept {

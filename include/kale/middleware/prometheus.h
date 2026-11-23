@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "kale/core/http_status.h"
 #include "kale/core/router.h"
 
 namespace kale {
@@ -28,6 +29,7 @@ public:
     PrometheusRegistry &operator=(const PrometheusRegistry &) = delete;
     // Throws invalid_argument for negative/nonfinite durations.
     void observe(std::string_view method, std::string_view route, int status, double seconds);
+    void observe(std::string_view method, std::string_view route, HttpStatus status, double seconds);
     std::vector<HttpMetricSample> snapshot() const;
     std::string serialize() const;
 private:

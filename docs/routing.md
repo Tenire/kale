@@ -90,11 +90,9 @@ void register_sample_routes(kale::HttpServer &server) {
 
 ### Path Parameters and Query Strings
 
-Path parameters are retrieved using `ctx.param(key)`, and query strings are retrieved with `ctx.query(key)` or `ctx.default_query(key, fallback)`:
+Untyped access is available through `ctx.param(key)`, `ctx.query(key)`, and `ctx.default_query(key, fallback)`. For scalar parameters, prefer the typed accessors: they parse the request value directly, reject malformed input, and distinguish a missing parameter from an invalid one:
 
 ```cpp
-#include <charconv>
-#include <optional>
 #include <string>
 #include <string_view>
 // Convenience headers (active):
@@ -104,17 +102,9 @@ Path parameters are retrieved using `ctx.param(key)`, and query strings are retr
 // #include "kale/core/context.h"
 // #include "kale/core/http_status.h"
 
-inline std::optional<int> parse_int_param(std::string_view sv) {
-    if (sv.empty()) return std::nullopt;
-    int val = 0;
-    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
-    if (ec == std::errc{} && ptr == sv.data() + sv.size()) return val;
-    return std::nullopt;
-}
-
 void handle_catalog_item(kale::Context &ctx) {
-    // Extract colon path parameter (:id)
-    auto id = parse_int_param(ctx.param("id"));
+    // Path parameter (:id): required, so nullopt means "not captured".
+    auto id = ctx.param_as<int>("id");
     if (!id || *id <= 0) {
         ctx.set_status(kale::HttpStatus::BadRequest);
         ctx.set_content_type("text/plain; charset=utf-8");
@@ -122,20 +112,57 @@ void handle_catalog_item(kale::Context &ctx) {
         return;
     }
 
-    // Extract query parameters (?category=hardware&page=1&limit=10)
+    // Query parameters (?category=hardware&page=1&limit=10)
+    int page = ctx.query_as<int>("page", 1);
+    int limit = ctx.query_as<int>("limit", 10);
     std::string category = ctx.default_query("category", "all");
-    std::string page = ctx.default_query("page", "1");
-    std::string limit = ctx.default_query("limit", "10");
 
     std::string out = "Item: " + std::to_string(*id) + "\nCategory: " + category +
-                      "\nPage: " + page + ", Limit: " + limit + "\n";
+                      "\nPage: " + std::to_string(page) + ", Limit: " + std::to_string(limit) + "\n";
     ctx.set_content_type("text/plain; charset=utf-8");
     ctx.string(out);
 }
 ```
 
+### Typed Scalar Extraction
+
+`ctx.query_as<T>`, `ctx.param_as<T>`, and `ctx.header_as<T>` are defined directly on `kale::Context` in both forms:
+
+```cpp
+template <ParamScalar T> std::optional<T> query_as(std::string_view key) const;   // no value -> nullopt
+template <ParamScalar T> T query_as(std::string_view key, T default_val) const;   // no value -> default_val
+```
+
+The same pair exists for `param_as` and `header_as`. Supported `T` are `bool`, signed/unsigned integers (except character types), `float`, and `double`; the `kale::ParamScalar` concept rejects anything else at compile time. Free-standing parsing is available as `kale::parse_param<T>(std::string_view)`, which returns `std::nullopt` instead of throwing.
+
+**Presence vs. validity**
+
+| Input | Result |
+|---|---|
+| Key absent (`/items?limit=5` with no `page`) | `std::nullopt`, or `default_val` for the two-argument form |
+| Present and parseable (`?page=3`) | the parsed value |
+| Present but empty (`?page=` or `X-Count:`) | throws `kale::HttpError::bad_request` |
+| Present but malformed (`?page=3x`, `?count=-1` for unsigned, `?ratio=nan`) | throws `kale::HttpError::bad_request` |
+
+The default argument covers absence only: a present invalid value still throws. The thrown error reports source `param_parse`, a reason of `invalid_query`, `invalid_path_param`, or `invalid_header`, and the offending key in its details map (the raw value is never echoed). The server turns it into a 400 response, or you can catch `kale::HttpError` and translate it yourself.
+
+**Accepted token formats**
+
+- Integers: optional `-` (signed only), base-10 digits, the entire token must parse (no whitespace, no `+` prefix, no trailing text), no overflow.
+- Floating point: the entire token must parse and be finite; `nan`, `inf`, and out-of-range exponents are rejected.
+- `bool`: exactly `"true"`, `"false"`, `"1"`, or `"0"`; use `header_as<bool>("X-Flag")` for flag-style headers.
+
+```cpp
+void handle_search(kale::Context &ctx) {
+    const int page = ctx.query_as<int>("page", 1);          // ?page= -> 400
+    const bool dry_run = ctx.header_as<bool>("X-Dry-Run", false);
+    const auto count = ctx.param_as<uint32_t>("count");     // negative -> 400
+}
+```
+
 ### Lifetime & Memory Boundaries
 - `ctx.param()` returns `std::string_view` pointing to buffers owned by the active request transaction.
+- `ctx.param_as<T>()` parses path parameters in place from borrowed storage. `ctx.header_as<T>()` copies the header value out exactly like `ctx.header()` (duplicate fields are folded with `", "`, which makes them fail scalar parsing). Query values are percent-decoded once into owned storage before parsing.
 - **Rule**: If you need to store or reference parameter data across asynchronous coroutine suspension points or beyond the lifetime of the handler, copy it into an owned `std::string`.
 
 ---

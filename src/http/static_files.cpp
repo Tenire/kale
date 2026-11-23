@@ -23,6 +23,7 @@
 #include "kale/core/context.h"
 #include "kale/core/router.h"
 #include "kale/http/file_cache.h"
+#include "kale/http/range.h"
 #include "kale/core/http_method.h"
 #include "kale/core/http_status.h"
 #include "kale/core/http_util.h"
@@ -134,116 +135,6 @@ bool if_none_match_matches(std::string_view header, std::string_view res_tag) {
     return false;
 }
 
-struct RangeSpec {
-    bool has_range{false};
-    bool valid{false};
-    size_t start{0};
-    size_t end{0}; // exclusive end
-};
-
-RangeSpec parse_byte_range(std::string_view range_header, size_t total_size) {
-    RangeSpec spec;
-    while (!range_header.empty() && (range_header.front() == ' ' || range_header.front() == '\t')) {
-        range_header.remove_prefix(1);
-    }
-    while (!range_header.empty() && (range_header.back() == ' ' || range_header.back() == '\t')) {
-        range_header.remove_suffix(1);
-    }
-    if (!range_header.starts_with("bytes=")) {
-        return spec;
-    }
-    spec.has_range = true;
-    std::string_view r = range_header.substr(6);
-    if (r.find(',') != std::string_view::npos) {
-        spec.valid = false;
-        return spec;
-    }
-    size_t dash = r.find('-');
-    if (dash == std::string_view::npos) {
-        spec.valid = false;
-        return spec;
-    }
-    std::string_view first = r.substr(0, dash);
-    std::string_view last = r.substr(dash + 1);
-
-    auto parse_u64 = [](std::string_view s, size_t &val) -> bool {
-        if (s.empty()) return false;
-        val = 0;
-        for (char c : s) {
-            if (c < '0' || c > '9') return false;
-            val = val * 10 + static_cast<size_t>(c - '0');
-        }
-        return true;
-    };
-
-    if (first.empty()) {
-        size_t suffix_len = 0;
-        if (!parse_u64(last, suffix_len) || suffix_len == 0) {
-            spec.valid = false;
-            return spec;
-        }
-        if (total_size == 0) {
-            spec.valid = false;
-            return spec;
-        }
-        spec.start = total_size > suffix_len ? total_size - suffix_len : 0;
-        spec.end = total_size;
-        spec.valid = true;
-        return spec;
-    } else {
-        size_t start_val = 0;
-        if (!parse_u64(first, start_val)) {
-            spec.valid = false;
-            return spec;
-        }
-        if (last.empty()) {
-            if (start_val >= total_size) {
-                spec.valid = false;
-                return spec;
-            }
-            spec.start = start_val;
-            spec.end = total_size;
-            spec.valid = true;
-            return spec;
-        } else {
-            size_t end_val = 0;
-            if (!parse_u64(last, end_val) || end_val < start_val) {
-                spec.valid = false;
-                return spec;
-            }
-            if (start_val >= total_size) {
-                spec.valid = false;
-                return spec;
-            }
-            spec.start = start_val;
-            spec.end = std::min(end_val + 1, total_size);
-            spec.valid = true;
-            return spec;
-        }
-    }
-}
-
-bool should_satisfy_range(std::string_view if_range_header, std::string_view res_etag, timespec mtime) {
-    if (if_range_header.empty()) return true;
-    while (!if_range_header.empty() && (if_range_header.front() == ' ' || if_range_header.front() == '\t')) {
-        if_range_header.remove_prefix(1);
-    }
-    while (!if_range_header.empty() && (if_range_header.back() == ' ' || if_range_header.back() == '\t')) {
-        if_range_header.remove_suffix(1);
-    }
-    if (if_range_header.starts_with("W/") || if_range_header.starts_with("w/")) {
-        return false;
-    }
-    if (if_range_header.front() == '"' && if_range_header.back() == '"') {
-        return strong_etag_match(if_range_header, res_etag);
-    }
-    time_t if_range_date = 0;
-    if (parse_http_date(if_range_header, if_range_date)) {
-        return mtime.tv_sec <= if_range_date;
-    }
-    return false;
-}
-
 coke::Task<void> stream_descriptor(Context &ctx, FileDescriptor &fd, size_t start, size_t end) {
     if (start >= end) {
         co_await fd.close();
@@ -324,15 +215,13 @@ coke::Task<void> serve_resolved_file(
         (!entry->zstd_content.empty() || !entry->gzip_content.empty());
 
     bool handle_range = false;
-    RangeSpec rspec;
-    if (status_code == static_cast<int>(HttpStatus::OK) && ctx.method() == HttpMethod::GET && ctx.has_header("Range")) {
-        std::string r_hdr = ctx.header("Range");
-        std::string if_r_hdr = ctx.has_header("If-Range") ? ctx.header("If-Range") : "";
-        if (should_satisfy_range(if_r_hdr, raw_etag, mtime)) {
-            rspec = parse_byte_range(r_hdr, file_size);
-            if (rspec.has_range) {
-                handle_range = true;
-            }
+    ResolvedByteRange resolved_range;
+    if (status_code == HttpStatus::OK && ctx.method() == HttpMethod::GET && ctx.has_header("Range")) {
+        const std::string_view if_range_header =
+            ctx.has_header("If-Range") ? ctx.header_view("If-Range") : std::string_view{};
+        if (evaluate_if_range(if_range_header, raw_etag, mtime.tv_sec)) {
+            resolved_range = parse_byte_range(ctx.header_view("Range"), file_size);
+            handle_range = resolved_range.status != ByteRangeResolveStatus::Absent;
         }
     }
 
@@ -355,7 +244,7 @@ coke::Task<void> serve_resolved_file(
 
     std::string selected_etag = make_representation_etag(raw_etag, content_encoding);
 
-    if (status_code == static_cast<int>(HttpStatus::OK)) {
+    if (status_code == HttpStatus::OK) {
         // RFC 7232 precedence: If-Match -> If-Unmodified-Since -> If-None-Match -> If-Modified-Since
         if (ctx.has_header("If-Match")) {
             if (!if_match_satisfied(ctx.header("If-Match"), selected_etag)) {
@@ -410,27 +299,20 @@ coke::Task<void> serve_resolved_file(
     if (!cache_control.empty()) ctx.set_header("Cache-Control", cache_control);
 
     if (handle_range) {
-        if (!rspec.valid) {
+        if (resolved_range.status == ByteRangeResolveStatus::Unsatisfiable) {
             if (fd.get() >= 0) co_await fd.close();
             ctx.set_status(HttpStatus::RangeNotSatisfiable);
-            ctx.set_header("Content-Range", "bytes */" + std::to_string(file_size));
+            ctx.set_header("Content-Range", format_unsatisfiable_content_range(file_size));
             ctx.set_header("Content-Length", "0");
             co_return;
         }
 
-        size_t start = rspec.start;
-        size_t end = rspec.end;
-        size_t length = end - start;
+        const size_t start = static_cast<size_t>(resolved_range.start);
+        const size_t end = static_cast<size_t>(resolved_range.end + 1);
+        const size_t length = end - start;
 
-        ctx.set_status(HttpStatus::PartialContent);
-        ctx.set_header("Content-Range", "bytes " + std::to_string(start) + "-" + std::to_string(end - 1) + "/" + std::to_string(file_size));
-        ctx.set_header("Content-Length", std::to_string(length));
+        apply_partial_content_headers(ctx, resolved_range);
         ctx.set_content_type(mime_type);
-
-        if (ctx.method() == HttpMethod::HEAD) {
-            if (fd.get() >= 0) co_await fd.close();
-            co_return;
-        }
 
         if (entry != nullptr) {
             ctx.body(std::string_view(entry->content).substr(start, length));

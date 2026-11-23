@@ -40,6 +40,10 @@ target("test_kale")
     add_tests("feature_errors",         {group = "http",  files = {"test_feature_errors.cpp", "test_main.cpp"}})
     add_tests("logger_routes",          {group = "http",  files = {"test_logger_routes.cpp", "test_main.cpp"}})
     add_tests("middleware_errors",      {group = "http",  files = {"test_middleware_errors.cpp", "test_main.cpp"}})
+    add_tests("range",                  {group = "http",  files = {"test_range.cpp", "test_main.cpp"}})
+    add_tests("typed_params",           {group = "http",  files = {"test_typed_params.cpp", "test_main.cpp"}})
+    add_tests("content_disposition",    {group = "http",  files = {"test_content_disposition.cpp", "test_main.cpp"}})
+    add_tests("http_status_helpers",    {group = "http",  files = {"test_http_status_helpers.cpp", "test_main.cpp"}})
     add_tests("request_body_probe",     {group = "probe", files = "request_body_probe.cpp"})
 
     -- Audit compile fixtures & runtime probe

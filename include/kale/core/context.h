@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <new>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -104,6 +105,52 @@ public:
      * @throws std::invalid_argument if keys.size() != out.size().
      */
     void queries(std::span<const std::string_view> keys, std::span<std::string> out) const;
+
+    // Typed scalar extraction: missing -> nullopt/default; present invalid (including empty) -> HttpError.
+    template <ParamScalar T>
+    std::optional<T> query_as(std::string_view key) const {
+        const std::optional<std::string> raw = find_query_value(key);
+        if (!raw) {
+            return std::nullopt;
+        }
+        return parse_or_throw<T>(*raw, key, "invalid_query", "Invalid query parameter");
+    }
+
+    template <ParamScalar T>
+    T query_as(std::string_view key, T default_val) const {
+        const std::optional<T> parsed = query_as<T>(key);
+        return parsed ? *parsed : default_val;
+    }
+
+    template <ParamScalar T>
+    std::optional<T> param_as(std::string_view key) const {
+        std::string_view raw{};
+        if (!find_param_view(key, raw)) {
+            return std::nullopt;
+        }
+        return parse_or_throw<T>(raw, key, "invalid_path_param", "Invalid path parameter");
+    }
+
+    template <ParamScalar T>
+    T param_as(std::string_view key, T default_val) const {
+        const std::optional<T> parsed = param_as<T>(key);
+        return parsed ? *parsed : default_val;
+    }
+
+    template <ParamScalar T>
+    std::optional<T> header_as(std::string_view key) const {
+        const std::optional<std::string> raw = find_header_value(key);
+        if (!raw) {
+            return std::nullopt;
+        }
+        return parse_or_throw<T>(*raw, key, "invalid_header", "Invalid header");
+    }
+
+    template <ParamScalar T>
+    T header_as(std::string_view key, T default_val) const {
+        const std::optional<T> parsed = header_as<T>(key);
+        return parsed ? *parsed : default_val;
+    }
 
     bool has_cookie(std::string_view name) const noexcept;
     std::string_view cookie(std::string_view name) const noexcept;
@@ -223,7 +270,8 @@ public:
         return *this;
     }
 
-    Context &redirect(std::string location, int status = static_cast<int>(HttpStatus::Found));
+    Context &redirect(std::string location, int status = to_status_code(HttpStatus::Found));
+    Context &redirect(std::string location, HttpStatus status);
 
     size_t resp_body_size() const noexcept;
 
@@ -261,6 +309,21 @@ private:
     void init();
     void prepare_chunked_body_if_needed();
     void sync_status_to_raw();
+
+    bool find_param_view(std::string_view key, std::string_view &out) const noexcept;
+    std::optional<std::string> find_query_value(std::string_view key) const;
+    std::optional<std::string> find_header_value(std::string_view key) const;
+
+    template <ParamScalar T>
+    static T parse_or_throw(std::string_view raw, std::string_view key, const char *reason, std::string_view label) {
+        if (const std::optional<T> parsed = parse_param<T>(raw)) {
+            return *parsed;
+        }
+        HttpError error = HttpError::bad_request(std::string(label) + ": " + std::string(key));
+        error.with_diagnostic("param_parse", std::string(reason))
+             .with_detail(std::string(key), "invalid value");
+        throw error;
+    }
 
     bool start_stream();
     void set_stream_close_hook(std::function<void()> hook);

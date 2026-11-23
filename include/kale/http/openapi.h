@@ -17,6 +17,7 @@
 
 #include <kale/http/field_desc.h>
 #include <kale/http/validator.h>
+#include <kale/core/http_status.h>
 #include <kale/core/router.h>
 
 namespace kale {
@@ -576,6 +577,16 @@ struct RouteDoc {
     RouteDoc &response(int status, std::string desc) {
         responses[status] = {std::move(desc), std::nullopt};
         return *this;
+    }
+
+    template <typename DTO>
+        requires HasKaleFields<DTO>
+    RouteDoc &response(HttpStatus status, std::string desc = "") {
+        return response<DTO>(to_status_code(status), std::move(desc));
+    }
+
+    RouteDoc &response(HttpStatus status, std::string desc) {
+        return response(to_status_code(status), std::move(desc));
     }
 };
 

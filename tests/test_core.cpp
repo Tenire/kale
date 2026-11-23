@@ -1341,12 +1341,16 @@ TEST_CASE("Range boundaries, JSON failures and one-shot middleware over HTTP") {
         CHECK_EQ(response.header("Content-Length"), std::to_string(expected.size()));
         CHECK_FALSE(response.has_header("Transfer-Encoding"));
     }
-    for (const auto range : {"bytes=5-2", "bytes=-0", "bytes=10-", "bytes=0-1,3-4", "bytes=abc-2", "bytes=99999999999999999999999999-"}) {
+    for (const auto range : {"bytes=5-2", "bytes=-0", "bytes=10-", "bytes=abc-2", "bytes=99999999999999999999999999-"}) {
         auto response = server.get("/file", {{"Range", range}});
         CHECK_EQ(response.status, 416);
         CHECK_EQ(response.header("Content-Range"), "bytes */10");
         CHECK_EQ(response.body, "");
     }
+    // RFC 9110 §14.2: an unsupported multi-range is ignored, serving 200 OK.
+    auto multirange = server.get("/file", {{"Range", "bytes=0-1,3-4"}});
+    CHECK_EQ(multirange.status, 200);
+    CHECK_EQ(multirange.body, "0123456789");
     auto head = server.request("/file", "HEAD", {{"Range", "bytes=2-4"}});
     CHECK_EQ(head.status, 200);
     CHECK_EQ(head.header("Content-Length"), "10");

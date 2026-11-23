@@ -92,7 +92,9 @@ HttpError &HttpError::with_header(std::string key, std::string value) {
     if (!is_valid_header_value(key) || !is_valid_header_value(value)) {
         throw std::invalid_argument("HttpError: header key or value contains CRLF/null characters");
     }
-    if (is_forbidden_error_header(key)) {
+    if (is_forbidden_error_header(key) &&
+        !(status_ == to_status_code(HttpStatus::RangeNotSatisfiable) &&
+          case_insensitive_equal(key, "content-range"))) {
         throw std::invalid_argument("HttpError: forbidden response framing/hop-by-hop header: '" + key + "'");
     }
 
@@ -112,11 +114,11 @@ HttpError &HttpError::with_detail(std::string key, std::string value) {
 }
 
 HttpError HttpError::bad_request(std::string message, std::string error_code) {
-    return HttpError(static_cast<int>(HttpStatus::BadRequest), std::move(message), std::move(error_code), true);
+    return HttpError(HttpStatus::BadRequest, std::move(message), std::move(error_code), true);
 }
 
 HttpError HttpError::unauthorized(std::string message, std::string error_code, std::string_view realm) {
-    HttpError err(static_cast<int>(HttpStatus::Unauthorized), std::move(message), std::move(error_code), true);
+    HttpError err(HttpStatus::Unauthorized, std::move(message), std::move(error_code), true);
     if (!realm.empty()) {
         err.with_header("WWW-Authenticate", "Bearer realm=\"" + escape_bearer_realm(realm) + "\"");
     } else {
@@ -126,15 +128,15 @@ HttpError HttpError::unauthorized(std::string message, std::string error_code, s
 }
 
 HttpError HttpError::forbidden(std::string message, std::string error_code) {
-    return HttpError(static_cast<int>(HttpStatus::Forbidden), std::move(message), std::move(error_code), true);
+    return HttpError(HttpStatus::Forbidden, std::move(message), std::move(error_code), true);
 }
 
 HttpError HttpError::not_found(std::string message, std::string error_code) {
-    return HttpError(static_cast<int>(HttpStatus::NotFound), std::move(message), std::move(error_code), true);
+    return HttpError(HttpStatus::NotFound, std::move(message), std::move(error_code), true);
 }
 
 HttpError HttpError::method_not_allowed(std::string allow_header, std::string message, std::string error_code) {
-    HttpError err(static_cast<int>(HttpStatus::MethodNotAllowed), std::move(message), std::move(error_code), true);
+    HttpError err(HttpStatus::MethodNotAllowed, std::move(message), std::move(error_code), true);
     if (!allow_header.empty()) {
         err.with_header("Allow", std::move(allow_header));
     }
@@ -142,19 +144,25 @@ HttpError HttpError::method_not_allowed(std::string allow_header, std::string me
 }
 
 HttpError HttpError::conflict(std::string message, std::string error_code) {
-    return HttpError(static_cast<int>(HttpStatus::Conflict), std::move(message), std::move(error_code), true);
+    return HttpError(HttpStatus::Conflict, std::move(message), std::move(error_code), true);
 }
 
 HttpError HttpError::payload_too_large(std::string message, std::string error_code) {
-    return HttpError(static_cast<int>(HttpStatus::PayloadTooLarge), std::move(message), std::move(error_code), true);
+    return HttpError(HttpStatus::PayloadTooLarge, std::move(message), std::move(error_code), true);
 }
 
 HttpError HttpError::unprocessable_entity(std::string message, std::string error_code) {
-    return HttpError(static_cast<int>(HttpStatus::UnprocessableEntity), std::move(message), std::move(error_code), true);
+    return HttpError(HttpStatus::UnprocessableEntity, std::move(message), std::move(error_code), true);
+}
+
+HttpError HttpError::range_not_satisfiable(uint64_t total_size, std::string message, std::string error_code) {
+    HttpError err(HttpStatus::RangeNotSatisfiable, std::move(message), std::move(error_code), true);
+    err.with_header("Content-Range", "bytes */" + std::to_string(total_size));
+    return err;
 }
 
 HttpError HttpError::too_many_requests(std::string message, int retry_after_seconds, std::string error_code) {
-    HttpError err(static_cast<int>(HttpStatus::TooManyRequests), std::move(message), std::move(error_code), true);
+    HttpError err(HttpStatus::TooManyRequests, std::move(message), std::move(error_code), true);
     if (retry_after_seconds > 0) {
         err.with_header("Retry-After", std::to_string(retry_after_seconds));
     }
@@ -162,11 +170,11 @@ HttpError HttpError::too_many_requests(std::string message, int retry_after_seco
 }
 
 HttpError HttpError::internal_error(std::string message, std::string error_code, bool is_exposed) {
-    return HttpError(static_cast<int>(HttpStatus::InternalServerError), std::move(message), std::move(error_code), is_exposed);
+    return HttpError(HttpStatus::InternalServerError, std::move(message), std::move(error_code), is_exposed);
 }
 
 HttpError HttpError::service_unavailable(std::string message, int retry_after_seconds, std::string error_code) {
-    HttpError err(static_cast<int>(HttpStatus::ServiceUnavailable), std::move(message), std::move(error_code), true);
+    HttpError err(HttpStatus::ServiceUnavailable, std::move(message), std::move(error_code), true);
     if (retry_after_seconds > 0) {
         err.with_header("Retry-After", std::to_string(retry_after_seconds));
     }

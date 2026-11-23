@@ -57,7 +57,7 @@ public:
     explicit ValidationError(const ValidationResult &result,
                              std::string message = "Validation Failed",
                              std::string error_code = "VALIDATION_FAILED")
-        : HttpError(static_cast<int>(HttpStatus::UnprocessableEntity), std::move(message), std::move(error_code), true) {
+        : HttpError(HttpStatus::UnprocessableEntity, std::move(message), std::move(error_code), true) {
         for (const auto &err : result.errors()) {
             with_detail(err.field, err.reason);
         }

@@ -2,6 +2,7 @@
 #define KALE_CORE_HTTP_ERROR_H
 
 #include <cctype>
+#include <cstdint>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -67,6 +68,7 @@ public:
     static HttpError conflict(std::string message = "Conflict", std::string error_code = "CONFLICT");
     static HttpError payload_too_large(std::string message = "Payload Too Large", std::string error_code = "PAYLOAD_TOO_LARGE");
     static HttpError unprocessable_entity(std::string message = "Unprocessable Entity", std::string error_code = "VALIDATION_FAILED");
+    static HttpError range_not_satisfiable(uint64_t total_size, std::string message = "Range Not Satisfiable", std::string error_code = "RANGE_NOT_SATISFIABLE");
     static HttpError too_many_requests(std::string message = "Too Many Requests", int retry_after_seconds = 0, std::string error_code = "RATE_LIMITED");
     static HttpError internal_error(std::string message = "Internal Server Error", std::string error_code = "INTERNAL_SERVER_ERROR", bool is_exposed = false);
     static HttpError service_unavailable(std::string message = "Service Unavailable", int retry_after_seconds = 0, std::string error_code = "SERVICE_UNAVAILABLE");
@@ -85,7 +87,7 @@ private:
 class JsonInputError : public HttpError {
 public:
     explicit JsonInputError(std::string message = "invalid JSON")
-        : HttpError(static_cast<int>(HttpStatus::BadRequest), std::move(message), "INVALID_JSON", true) {}
+        : HttpError(HttpStatus::BadRequest, std::move(message), "INVALID_JSON", true) {}
 };
 
 } // namespace kale

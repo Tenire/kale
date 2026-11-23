@@ -49,6 +49,18 @@ enum class HttpStatus : int {
     HTTPVersionNotSupported = 505
 };
 
+constexpr int to_status_code(HttpStatus status) noexcept {
+    return static_cast<int>(status);
+}
+
+constexpr bool operator==(int lhs, HttpStatus rhs) noexcept {
+    return lhs == to_status_code(rhs);
+}
+
+constexpr bool operator==(HttpStatus lhs, int rhs) noexcept {
+    return to_status_code(lhs) == rhs;
+}
+
 constexpr std::string_view status_phrase(int status) noexcept {
     switch (status) {
         case 100: return "Continue";
