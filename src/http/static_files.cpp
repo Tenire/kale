@@ -22,6 +22,7 @@
 #include "kale/core/compress.h"
 #include "kale/core/context.h"
 #include "kale/core/router.h"
+#include "kale/http/conditional.h"
 #include "kale/http/file_cache.h"
 #include "kale/http/range.h"
 #include "kale/core/http_method.h"
@@ -33,107 +34,6 @@
 namespace kale {
 
 namespace {
-
-std::string format_http_date(time_t sec) {
-    struct tm tm_buf{};
-    gmtime_r(&sec, &tm_buf);
-    char buf[64];
-    size_t len = strftime(buf, sizeof(buf), "%a, %d %b %Y %H:%M:%S GMT", &tm_buf);
-    return std::string(buf, len);
-}
-
-bool parse_http_date(std::string_view str, time_t &out_time) {
-    while (!str.empty() && (str.front() == ' ' || str.front() == '\t')) str.remove_prefix(1);
-    while (!str.empty() && (str.back() == ' ' || str.back() == '\t')) str.remove_suffix(1);
-    if (str.empty()) return false;
-
-    std::string s(str);
-    struct tm tm_buf{};
-    if (strptime(s.c_str(), "%a, %d %b %Y %H:%M:%S GMT", &tm_buf) != nullptr) {
-        out_time = timegm(&tm_buf);
-        return true;
-    }
-    if (strptime(s.c_str(), "%A, %d-%b-%y %H:%M:%S GMT", &tm_buf) != nullptr) {
-        out_time = timegm(&tm_buf);
-        return true;
-    }
-    if (strptime(s.c_str(), "%a %b %e %H:%M:%S %Y", &tm_buf) != nullptr) {
-        out_time = timegm(&tm_buf);
-        return true;
-    }
-    return false;
-}
-
-bool strong_etag_match(std::string_view req_tag, std::string_view res_tag) {
-    if (req_tag.starts_with("W/") || req_tag.starts_with("w/")) return false;
-    if (res_tag.starts_with("W/") || res_tag.starts_with("w/")) return false;
-    return req_tag == res_tag;
-}
-
-std::string_view extract_opaque_tag(std::string_view tag) {
-    if (tag.starts_with("W/") || tag.starts_with("w/")) {
-        tag.remove_prefix(2);
-    }
-    return tag;
-}
-
-bool weak_etag_match(std::string_view req_tag, std::string_view res_tag) {
-    return extract_opaque_tag(req_tag) == extract_opaque_tag(res_tag);
-}
-
-bool if_match_satisfied(std::string_view header, std::string_view res_tag) {
-    while (!header.empty()) {
-        while (!header.empty() && (header.front() == ' ' || header.front() == '\t' || header.front() == ',')) {
-            header.remove_prefix(1);
-        }
-        if (header.empty()) break;
-        if (header.front() == '*') return true;
-        size_t end = 0;
-        if (header.front() == '"') {
-            end = header.find('"', 1);
-            if (end != std::string_view::npos) end += 1;
-            else end = header.size();
-        } else {
-            end = header.find(',');
-            if (end == std::string_view::npos) end = header.size();
-        }
-        std::string_view tag = header.substr(0, end);
-        header.remove_prefix(end);
-        while (!tag.empty() && (tag.front() == ' ' || tag.front() == '\t')) tag.remove_prefix(1);
-        while (!tag.empty() && (tag.back() == ' ' || tag.back() == '\t')) tag.remove_suffix(1);
-        if (strong_etag_match(tag, res_tag)) return true;
-    }
-    return false;
-}
-
-bool if_none_match_matches(std::string_view header, std::string_view res_tag) {
-    while (!header.empty()) {
-        while (!header.empty() && (header.front() == ' ' || header.front() == '\t' || header.front() == ',')) {
-            header.remove_prefix(1);
-        }
-        if (header.empty()) break;
-        if (header.front() == '*') return true;
-        size_t end = 0;
-        if (header.starts_with("W/\"") || header.starts_with("w/\"")) {
-            end = header.find('"', 3);
-            if (end != std::string_view::npos) end += 1;
-            else end = header.size();
-        } else if (header.front() == '"') {
-            end = header.find('"', 1);
-            if (end != std::string_view::npos) end += 1;
-            else end = header.size();
-        } else {
-            end = header.find(',');
-            if (end == std::string_view::npos) end = header.size();
-        }
-        std::string_view tag = header.substr(0, end);
-        header.remove_prefix(end);
-        while (!tag.empty() && (tag.front() == ' ' || tag.front() == '\t')) tag.remove_prefix(1);
-        while (!tag.empty() && (tag.back() == ' ' || tag.back() == '\t')) tag.remove_suffix(1);
-        if (weak_etag_match(tag, res_tag)) return true;
-    }
-    return false;
-}
 
 coke::Task<void> stream_descriptor(Context &ctx, FileDescriptor &fd, size_t start, size_t end) {
     if (start >= end) {
@@ -245,49 +145,22 @@ coke::Task<void> serve_resolved_file(
     std::string selected_etag = make_representation_etag(raw_etag, content_encoding);
 
     if (status_code == HttpStatus::OK) {
-        // RFC 7232 precedence: If-Match -> If-Unmodified-Since -> If-None-Match -> If-Modified-Since
-        if (ctx.has_header("If-Match")) {
-            if (!if_match_satisfied(ctx.header("If-Match"), selected_etag)) {
-                if (fd.get() >= 0) co_await fd.close();
-                ctx.set_status(412).string("Precondition Failed");
-                co_return;
-            }
-        } else if (ctx.has_header("If-Unmodified-Since")) {
-            time_t unmod_date = 0;
-            if (parse_http_date(ctx.header("If-Unmodified-Since"), unmod_date)) {
-                if (mtime.tv_sec > unmod_date) {
-                    if (fd.get() >= 0) co_await fd.close();
-                    ctx.set_status(412).string("Precondition Failed");
-                    co_return;
-                }
-            }
+        const ConditionalResult cond = evaluate_preconditions(ctx, selected_etag, mtime.tv_sec);
+        if (cond == ConditionalResult::PreconditionFailed) {
+            if (fd.get() >= 0) co_await fd.close();
+            ctx.set_status(412).string("Precondition Failed");
+            co_return;
         }
-
-        if (ctx.has_header("If-None-Match")) {
-            if (if_none_match_matches(ctx.header("If-None-Match"), selected_etag)) {
-                if (fd.get() >= 0) co_await fd.close();
-                ctx.set_status(HttpStatus::NotModified);
-                ctx.set_header("ETag", selected_etag);
-                ctx.set_header("Last-Modified", last_modified);
-                if (has_precompressed) ctx.set_header("Vary", "Accept-Encoding");
-                if (!cache_control.empty()) ctx.set_header("Cache-Control", cache_control);
-                ctx.set_header("Content-Length", "0");
-                co_return;
-            }
-        } else if (ctx.has_header("If-Modified-Since")) {
-            time_t mod_date = 0;
-            if (parse_http_date(ctx.header("If-Modified-Since"), mod_date)) {
-                if (mtime.tv_sec <= mod_date) {
-                    if (fd.get() >= 0) co_await fd.close();
-                    ctx.set_status(HttpStatus::NotModified);
-                    ctx.set_header("ETag", selected_etag);
-                    ctx.set_header("Last-Modified", last_modified);
-                    if (has_precompressed) ctx.set_header("Vary", "Accept-Encoding");
-                    if (!cache_control.empty()) ctx.set_header("Cache-Control", cache_control);
-                    ctx.set_header("Content-Length", "0");
-                    co_return;
-                }
-            }
+        if (cond == ConditionalResult::NotModified) {
+            if (fd.get() >= 0) co_await fd.close();
+            reply_not_modified(
+                ctx,
+                selected_etag,
+                mtime.tv_sec,
+                cache_control,
+                has_precompressed ? std::string_view("Accept-Encoding") : std::string_view{}
+            );
+            co_return;
         }
 
         ctx.set_header("Accept-Ranges", "bytes");

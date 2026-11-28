@@ -522,4 +522,240 @@ TEST_CASE("E2E HTTP Server serving OpenAPI specification with detached ownership
     }
 }
 
+TEST_CASE("PatchField<T> OpenAPI schema reflection") {
+    struct PatchProfileDTO {
+        kale::PatchField<std::string> display_name;
+        kale::PatchField<std::string> email;
+        kale::PatchField<int> age;
+
+        KALE_BIND(
+            KALE_FIELD(display_name, min_len(2), max_len(40)),
+            KALE_FIELD(email, required(), is_email()),
+            KALE_FIELD(age, gte(0), lte(150))
+        )
+    };
+
+    struct BadPatchBoundsDTO {
+        kale::PatchField<int> score;
+        KALE_BIND(
+            KALE_FIELD(score, gte(50), lte(10))
+        )
+    };
+
+    auto schema = kale::reflect_schema<PatchProfileDTO>();
+    REQUIRE_EQ(schema.properties.size(), 3u);
+
+    const auto &dn = schema.properties.at("display_name");
+    CHECK_EQ(dn.type, "string");
+    CHECK(dn.nullable);
+    CHECK_EQ(dn.extensions.at("x-kale-min-byte-length").u64_val, 2u);
+    CHECK_EQ(dn.extensions.at("x-kale-max-byte-length").u64_val, 40u);
+    CHECK(std::find(schema.required.begin(), schema.required.end(), "display_name") == schema.required.end());
+
+    const auto &em = schema.properties.at("email");
+    CHECK_EQ(em.type, "string");
+    CHECK_EQ(em.format, "email");
+    // PatchField with rules::required() requires key presence while remaining nullable.
+    CHECK(em.nullable);
+    CHECK(std::find(schema.required.begin(), schema.required.end(), "email") != schema.required.end());
+
+    const auto &age = schema.properties.at("age");
+    CHECK_EQ(age.type, "integer");
+    CHECK(age.nullable);
+    REQUIRE(age.minimum.has_value());
+    REQUIRE(age.maximum.has_value());
+    CHECK_EQ(age.minimum->as_double(), doctest::Approx(0.0));
+    CHECK_EQ(age.maximum->as_double(), doctest::Approx(150.0));
+
+    CHECK_THROWS_AS(kale::reflect_schema<BadPatchBoundsDTO>(), std::invalid_argument);
+}
+
+TEST_CASE("OpenAPI extensions: security schemes, per-op security, binary responses, params, hidden routes") {
+    kale::Router router;
+    router.GET("/api/v1/users/:user_id/avatar", [](kale::Context &ctx) { ctx.string("bin"); }).name("users.avatar");
+    router.POST("/api/v1/reports", [](kale::Context &ctx) { ctx.string("report"); }).name("reports.create");
+    router.GET("/internal/metrics", [](kale::Context &ctx) { ctx.string("metrics"); }).name("shared_op_id");
+    router.GET("/api/v1/health", [](kale::Context &ctx) { ctx.string("ok"); }).name("shared_op_id");
+
+    auto snapshot = router.routes();
+
+    kale::OpenApiConfig config;
+    config.title = "Extended API";
+    config.version = "1.2.0";
+    config.security_schemes["bearerAuth"] = kale::OpenApiSecurityScheme::http_bearer("JWT", "Bearer token");
+    config.security_schemes["apiKeyHeader"] = kale::OpenApiSecurityScheme::api_key_header("X-API-Key", "Header key");
+    config.security_schemes["apiKeyCookie"] = kale::OpenApiSecurityScheme::api_key_cookie("sid");
+    config.security_schemes["apiKeyQuery"] = kale::OpenApiSecurityScheme::api_key_query("key");
+    config.security_schemes["oidc"] = kale::OpenApiSecurityScheme::open_id_connect(
+        "https://auth.example.com/.well-known/openid-configuration", "OIDC discovery");
+
+    kale::OpenApiSchema user_id_schema;
+    user_id_schema.type = "integer";
+    user_id_schema.format = "int64";
+
+    kale::OpenApiSchema trace_schema;
+    trace_schema.type = "string";
+    trace_schema.format = "uuid";
+
+    kale::OpenApiRegistry registry;
+    registry.associate(kale::HttpMethod::GET, "/api/v1/users/:user_id/avatar")
+        .set_summary("Download user avatar")
+        .path_param("user_id", "Numeric user identifier", user_id_schema)
+        .header_param("X-Request-Id", "Trace correlation ID", true, trace_schema)
+        .header_param("X-Client-Version", "Optional client version")
+        .add_security("bearerAuth", {"avatars:read"})
+        .add_security_requirement({{"apiKeyHeader", {}}, {"apiKeyQuery", {}}})
+        .response(200, "PNG image", "image/png", kale::OpenApiSchema::binary())
+        .response(kale::HttpStatus::NotFound, "Not found");
+
+    registry.associate(kale::HttpMethod::POST, "/api/v1/reports")
+        .set_summary("Generate report")
+        .add_security("oidc", {"reports:write"})
+        .response<UserResponse>(kale::HttpStatus::Created, "Custom media JSON", "application/vnd.kale+json")
+        .response(202, "Accepted plain text", "text/plain");
+
+    // Hidden route shares operationId "shared_op_id" with /api/v1/health; hidden routes skip opId registration.
+    registry.associate(kale::HttpMethod::GET, "/internal/metrics")
+        .set_summary("Internal metrics")
+        .set_hidden(true);
+
+    registry.associate(kale::HttpMethod::GET, "/api/v1/health")
+        .set_summary("Public health check")
+        .response(200, "Healthy");
+
+    SUBCASE("Generates valid securitySchemes, per-op security, media types, merged params, and hides hidden routes") {
+        auto doc = kale::generate_openapi(config, snapshot, registry);
+        auto j = nlohmann::json::parse(doc.dump());
+
+        // components.securitySchemes
+        REQUIRE(j.contains("components"));
+        const auto &schemes = j["components"]["securitySchemes"];
+        CHECK_EQ(schemes["bearerAuth"]["type"], "http");
+        CHECK_EQ(schemes["bearerAuth"]["scheme"], "bearer");
+        CHECK_EQ(schemes["bearerAuth"]["bearerFormat"], "JWT");
+        CHECK_EQ(schemes["bearerAuth"]["description"], "Bearer token");
+
+        CHECK_EQ(schemes["apiKeyHeader"]["type"], "apiKey");
+        CHECK_EQ(schemes["apiKeyHeader"]["name"], "X-API-Key");
+        CHECK_EQ(schemes["apiKeyHeader"]["in"], "header");
+
+        CHECK_EQ(schemes["apiKeyCookie"]["in"], "cookie");
+        CHECK_EQ(schemes["apiKeyQuery"]["in"], "query");
+
+        CHECK_EQ(schemes["oidc"]["type"], "openIdConnect");
+        CHECK_EQ(schemes["oidc"]["openIdConnectUrl"],
+                 "https://auth.example.com/.well-known/openid-configuration");
+
+        // Hidden route omitted; visible route with same operationId kept
+        CHECK_FALSE(j["paths"].contains("/internal/metrics"));
+        REQUIRE(j["paths"].contains("/api/v1/health"));
+        CHECK_EQ(j["paths"]["/api/v1/health"]["get"]["operationId"], "shared_op_id");
+
+        // Avatar route: merged path_param, header_params, security, binary response
+        const auto &avatar = j["paths"]["/api/v1/users/{user_id}/avatar"]["get"];
+        REQUIRE_EQ(avatar["parameters"].size(), 3u);
+        CHECK_EQ(avatar["parameters"][0]["name"], "user_id");
+        CHECK_EQ(avatar["parameters"][0]["in"], "path");
+        CHECK_EQ(avatar["parameters"][0]["required"], true);
+        CHECK_EQ(avatar["parameters"][0]["description"], "Numeric user identifier");
+        CHECK_EQ(avatar["parameters"][0]["schema"]["type"], "integer");
+        CHECK_EQ(avatar["parameters"][0]["schema"]["format"], "int64");
+
+        CHECK_EQ(avatar["parameters"][1]["name"], "X-Request-Id");
+        CHECK_EQ(avatar["parameters"][1]["in"], "header");
+        CHECK_EQ(avatar["parameters"][1]["required"], true);
+        CHECK_EQ(avatar["parameters"][1]["schema"]["type"], "string");
+        CHECK_EQ(avatar["parameters"][1]["schema"]["format"], "uuid");
+
+        CHECK_EQ(avatar["parameters"][2]["name"], "X-Client-Version");
+        CHECK_EQ(avatar["parameters"][2]["in"], "header");
+        CHECK_EQ(avatar["parameters"][2]["required"], false);
+        CHECK_EQ(avatar["parameters"][2]["schema"]["type"], "string");
+
+        REQUIRE_EQ(avatar["security"].size(), 2u);
+        CHECK_EQ(avatar["security"][0]["bearerAuth"][0], "avatars:read");
+        CHECK(avatar["security"][1].contains("apiKeyHeader"));
+        CHECK(avatar["security"][1].contains("apiKeyQuery"));
+
+        const auto &png_resp = avatar["responses"]["200"];
+        CHECK_EQ(png_resp["description"], "PNG image");
+        CHECK_EQ(png_resp["content"]["image/png"]["schema"]["type"], "string");
+        CHECK_EQ(png_resp["content"]["image/png"]["schema"]["format"], "binary");
+        CHECK_FALSE(avatar["responses"]["404"].contains("content"));
+
+        // Reports route: custom DTO content_type and schema-less content_type
+        const auto &reports = j["paths"]["/api/v1/reports"]["post"];
+        CHECK(reports["responses"]["201"]["content"].contains("application/vnd.kale+json"));
+        CHECK_EQ(reports["responses"]["201"]["content"]["application/vnd.kale+json"]["schema"]["type"], "object");
+        CHECK(reports["responses"]["202"]["content"].contains("text/plain"));
+        CHECK(reports["responses"]["202"]["content"]["text/plain"].empty());
+    }
+
+    SUBCASE("Fail-fast validation errors") {
+        // Undeclared security scheme on route
+        {
+            kale::Router r;
+            r.GET("/secure", [](kale::Context &c) { c.string("ok"); });
+            kale::OpenApiRegistry reg;
+            reg.associate(kale::HttpMethod::GET, "/secure").add_security("missingScheme");
+            CHECK_THROWS_AS(kale::generate_openapi(config, r.routes(), reg), std::invalid_argument);
+        }
+
+        // Invalid http security scheme (missing scheme)
+        {
+            kale::OpenApiConfig bad_cfg;
+            kale::OpenApiSecurityScheme s;
+            s.type = "http";
+            bad_cfg.security_schemes["badHttp"] = s;
+            CHECK_THROWS_AS(kale::generate_openapi(bad_cfg, {}), std::invalid_argument);
+        }
+
+        // Invalid apiKey security scheme (missing name/in or bad in)
+        {
+            kale::OpenApiConfig bad_cfg;
+            kale::OpenApiSecurityScheme s;
+            s.type = "apiKey";
+            s.name = "X-Key";
+            bad_cfg.security_schemes["badApiKey"] = s;
+            CHECK_THROWS_AS(kale::generate_openapi(bad_cfg, {}), std::invalid_argument);
+        }
+        {
+            kale::OpenApiConfig bad_cfg;
+            kale::OpenApiSecurityScheme s;
+            s.type = "apiKey";
+            s.name = "X-Key";
+            s.in = "body";
+            bad_cfg.security_schemes["badApiKeyLoc"] = s;
+            CHECK_THROWS_AS(kale::generate_openapi(bad_cfg, {}), std::invalid_argument);
+        }
+
+        // Invalid openIdConnect security scheme (missing url)
+        {
+            kale::OpenApiConfig bad_cfg;
+            kale::OpenApiSecurityScheme s;
+            s.type = "openIdConnect";
+            bad_cfg.security_schemes["badOidc"] = s;
+            CHECK_THROWS_AS(kale::generate_openapi(bad_cfg, {}), std::invalid_argument);
+        }
+
+        // Unknown path_param name
+        {
+            kale::Router r;
+            r.GET("/items/:id", [](kale::Context &c) { c.string("ok"); });
+            kale::OpenApiRegistry reg;
+            reg.associate(kale::HttpMethod::GET, "/items/:id").path_param("wrong_name", "Desc");
+            CHECK_THROWS_AS(kale::generate_openapi(config, r.routes(), reg), std::invalid_argument);
+        }
+
+        // Hidden orphan RouteDoc still fails orphan-route verification
+        {
+            kale::Router r;
+            r.GET("/exists", [](kale::Context &c) { c.string("ok"); });
+            kale::OpenApiRegistry reg;
+            reg.associate(kale::HttpMethod::GET, "/does-not-exist").set_hidden(true);
+            CHECK_THROWS_AS(kale::generate_openapi(config, r.routes(), reg), std::invalid_argument);
+        }
+    }
+}
+
 } // TEST_SUITE("openapi")

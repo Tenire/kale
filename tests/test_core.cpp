@@ -4594,4 +4594,255 @@ TEST_CASE("Blueprint max_body_size inheritance, overrides, and HTTP short-circui
     auto res_405 = server.request("/api/inherited_before", "DELETE", {}, std::string(25, 'u'));
     CHECK_EQ(res_405.status, 405);
 }
+
+TEST_CASE("HttpServer shutdown lifecycle idempotency and state transitions") {
+    auto make_server = []() {
+        kale::HttpServerParams params;
+        params.logger = kale::Logger::off();
+        return std::make_unique<kale::HttpServer>(params);
+    };
+
+    // Never-started server: shutdown / wait_finish / stop are safe no-ops
+    {
+        auto srv = make_server();
+        CHECK_FALSE(srv->is_running());
+        CHECK_EQ(srv->uptime_seconds(), 0);
+        srv->shutdown();
+        srv->wait_finish();
+        srv->stop();
+        srv->shutdown();
+        CHECK_FALSE(srv->is_running());
+        CHECK_EQ(srv->uptime_seconds(), 0);
+    }
+
+    // Standard shutdown -> wait_finish -> destructor, plus rejecting start() while running or draining
+    {
+        auto srv = make_server();
+        REQUIRE_EQ(srv->start("127.0.0.1", 0), 0);
+        CHECK(srv->is_running());
+        CHECK_EQ(srv->start("127.0.0.1", 0), -1);
+
+        srv->shutdown();
+        CHECK_FALSE(srv->is_running());
+        CHECK_EQ(srv->uptime_seconds(), 0);
+        CHECK_EQ(srv->start("127.0.0.1", 0), -1);
+
+        srv->wait_finish();
+        CHECK_FALSE(srv->is_running());
+        CHECK_EQ(srv->uptime_seconds(), 0);
+    }
+
+    // Double shutdown -> wait_finish
+    {
+        auto srv = make_server();
+        REQUIRE_EQ(srv->start("127.0.0.1", 0), 0);
+        srv->shutdown();
+        srv->shutdown();
+        CHECK_FALSE(srv->is_running());
+        srv->wait_finish();
+        CHECK_FALSE(srv->is_running());
+    }
+
+    // shutdown -> stop
+    {
+        auto srv = make_server();
+        REQUIRE_EQ(srv->start("127.0.0.1", 0), 0);
+        srv->shutdown();
+        srv->stop();
+        CHECK_FALSE(srv->is_running());
+    }
+
+    // stop -> wait_finish
+    {
+        auto srv = make_server();
+        REQUIRE_EQ(srv->start("127.0.0.1", 0), 0);
+        srv->stop();
+        srv->wait_finish();
+        CHECK_FALSE(srv->is_running());
+    }
+}
+
+TEST_CASE("HttpServer shutdown then destructor drains in-flight request") {
+    std::promise<void> in_handler_promise;
+    auto in_handler = in_handler_promise.get_future();
+    std::atomic<bool> release_handler{false};
+
+    std::string resp_headers;
+    std::string resp_body;
+    std::thread client_thread;
+    std::thread release_thread;
+
+    {
+        kale::HttpServerParams params;
+        params.logger = kale::Logger::off();
+        kale::HttpServer srv(params);
+        srv.GET("/inflight", [&](kale::Context &ctx) -> coke::Task<void> {
+            in_handler_promise.set_value();
+            for (int i = 0; i < 400 && !release_handler.load(std::memory_order_acquire); ++i) {
+                co_await coke::sleep(std::chrono::milliseconds(5));
+            }
+            ctx.string("drained-on-dtor");
+        });
+
+        REQUIRE_EQ(srv.start("127.0.0.1", 0), 0);
+        const auto port = static_cast<unsigned short>(srv.listen_port());
+        REQUIRE_GT(port, 0);
+
+        client_thread = std::thread([port, &resp_headers, &resp_body]() {
+            RawStreamClient client(port);
+            client.send_request("/inflight", false);
+            resp_headers = client.read_headers();
+            resp_body = client.read_body_until_close(resp_headers);
+        });
+
+        REQUIRE_EQ(in_handler.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+        srv.shutdown();
+        CHECK_FALSE(srv.is_running());
+
+        release_thread = std::thread([&release_handler]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            release_handler.store(true, std::memory_order_release);
+        });
+        // Destructor runs without manual wait_finish() and must block until the in-flight request completes.
+    }
+
+    release_thread.join();
+    client_thread.join();
+
+    CHECK(resp_headers.find("200 OK") != std::string::npos);
+    CHECK_EQ(resp_body, "drained-on-dtor");
+}
+
+TEST_CASE("HttpServer double-buffered hot restart on same port") {
+    std::promise<void> in_handler_promise;
+    auto in_handler = in_handler_promise.get_future();
+    std::atomic<bool> release_handler{false};
+
+    kale::HttpServerParams params;
+    params.logger = kale::Logger::off();
+
+    kale::HttpServer server_a(params);
+    server_a.GET("/slow", [&](kale::Context &ctx) -> coke::Task<void> {
+        in_handler_promise.set_value();
+        for (int i = 0; i < 400 && !release_handler.load(std::memory_order_acquire); ++i) {
+            co_await coke::sleep(std::chrono::milliseconds(5));
+        }
+        ctx.string("from-server-a");
+    });
+
+    REQUIRE_EQ(server_a.start("127.0.0.1", 0), 0);
+    const auto port = static_cast<unsigned short>(server_a.listen_port());
+    REQUIRE_GT(port, 0);
+
+    RawStreamClient client_a(port);
+    client_a.send_request("/slow", false);
+    REQUIRE_EQ(in_handler.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+
+    // Close Server A's listen socket while client_a's request is still in-flight.
+    server_a.shutdown();
+    CHECK_FALSE(server_a.is_running());
+
+    // Native listener unbind is asynchronous; keep the old request paused during handoff.
+    kale::HttpServer server_b(params);
+    server_b.GET("/hello", [](kale::Context &ctx) {
+        ctx.string("from-server-b");
+    });
+    int started = server_b.start("127.0.0.1", port);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (started != 0 && errno == EADDRINUSE && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        started = server_b.start("127.0.0.1", port);
+    }
+    REQUIRE_EQ(started, 0);
+    CHECK(server_b.is_running());
+
+    // Server B serves new connections while Server A is still draining.
+    auto res_b = send_raw_http(port,
+        "GET /hello HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Connection: close\r\n\r\n");
+    CHECK_EQ(res_b.status, 200);
+    CHECK_EQ(res_b.body, "from-server-b");
+
+    // Server A must finish the in-flight reply before closing the old connection.
+    release_handler.store(true, std::memory_order_release);
+    const std::string headers_a = client_a.read_headers();
+    const std::string body_a = client_a.read_body_until_close(headers_a);
+    CHECK(headers_a.find("200 OK") != std::string::npos);
+    CHECK_EQ(body_a, "from-server-a");
+
+    char eof_buf[1];
+    CHECK_EQ(::recv(client_a.fd(), eof_buf, 1, 0), 0);
+    client_a.close();
+
+    server_a.wait_finish();
+    CHECK_FALSE(server_a.is_running());
+    server_b.stop();
+}
+
+TEST_CASE("HttpServer native shutdown closes keep-alive after a complete in-flight reply") {
+    auto ascii_lower = [](std::string s) {
+        for (char &c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
+    };
+
+    for (bool gov : {true, false}) {
+        CAPTURE(gov);
+
+        std::promise<void> in_handler_promise;
+        auto in_handler = in_handler_promise.get_future();
+        std::atomic<bool> release_handler{false};
+
+        kale::HttpServerParams params;
+        params.logger = kale::Logger::off();
+        params.connection_governance = gov;
+
+        kale::HttpServer srv(params);
+        srv.GET("/ping", [](kale::Context &ctx) {
+            ctx.string("pong");
+        });
+        srv.GET("/drain", [&](kale::Context &ctx) -> coke::Task<void> {
+            in_handler_promise.set_value();
+            for (int i = 0; i < 400 && !release_handler.load(std::memory_order_acquire); ++i) {
+                co_await coke::sleep(std::chrono::milliseconds(5));
+            }
+            ctx.string("draining-ok");
+        });
+
+        REQUIRE_EQ(srv.start("127.0.0.1", 0), 0);
+        const auto port = static_cast<unsigned short>(srv.listen_port());
+        REQUIRE_GT(port, 0);
+
+        RawStreamClient client(port);
+
+        // Normal keep-alive request before shutdown preserves keep-alive.
+        client.send_request("/ping", false);
+        const std::string ping_headers = client.read_headers();
+        const std::string ping_body = client.read_body_until_close(ping_headers);
+        CHECK(ping_headers.find("200 OK") != std::string::npos);
+        CHECK(ascii_lower(ping_headers).find("connection: close") == std::string::npos);
+        CHECK_EQ(ping_body, "pong");
+
+        // Second request on the same keep-alive connection completes after shutdown() begins draining.
+        client.send_request("/drain", false);
+        REQUIRE_EQ(in_handler.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+
+        srv.shutdown();
+        release_handler.store(true, std::memory_order_release);
+
+        const std::string drain_headers = client.read_headers();
+        const std::string drain_body = client.read_body_until_close(drain_headers);
+        CHECK(drain_headers.find("200 OK") != std::string::npos);
+        CHECK(ascii_lower(drain_headers).find("connection: close") == std::string::npos);
+        CHECK_EQ(drain_body, "draining-ok");
+
+        char eof_buf[1];
+        CHECK_EQ(::recv(client.fd(), eof_buf, 1, 0), 0);
+        client.close();
+
+        srv.wait_finish();
+    }
+}
 } // TEST_SUITE("core")

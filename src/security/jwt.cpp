@@ -617,10 +617,18 @@ JwtValidator& JwtValidator::set_clock(std::function<int64_t()> clock_fn) {
     return *this;
 }
 
-JwtResult<VerifiedJwtClaims> JwtValidator::verify_common(
+struct JwtValidator::ParsedHeader {
+    std::string_view signing_input;
+    std::string_view payload_b64;
+    std::string_view sig_b64;
+    JwtAlgorithm alg{JwtAlgorithm::HS256};
+    std::string typ;
+    std::string kid;
+};
+
+JwtResult<JwtValidator::ParsedHeader> JwtValidator::parse_and_validate_header(
     std::string_view token,
-    std::optional<bool> is_pem_verifier,
-    std::function<JwtError(std::string_view signing_input, std::string_view sig_b64, JwtAlgorithm alg, std::string_view kid)> signature_verifier) const {
+    std::optional<bool> is_pem_verifier) const {
 
     if (token.empty() || token.size() > MAX_JWT_COMPACT_SIZE) {
         return {JwtError::MalformedToken};
@@ -764,13 +772,20 @@ JwtResult<VerifiedJwtClaims> JwtValidator::verify_common(
         }
     }
 
-    // Verify signature before parsing claims payload.
-    JwtError sig_err = signature_verifier(signing_input, sig_b64, alg, kid);
-    if (sig_err != JwtError::None) {
-        return {sig_err};
-    }
+    return {ParsedHeader{
+        signing_input,
+        payload_b64,
+        sig_b64,
+        alg,
+        std::move(typ),
+        std::move(kid)
+    }, JwtError::None};
+}
 
-    auto payload_decoded = Base64::decode_url(payload_b64);
+JwtResult<VerifiedJwtClaims> JwtValidator::validate_payload_and_claims(
+    const ParsedHeader &parsed) const {
+
+    auto payload_decoded = Base64::decode_url(parsed.payload_b64);
     if (!payload_decoded) {
         return {JwtError::InvalidBase64};
     }
@@ -788,7 +803,7 @@ JwtResult<VerifiedJwtClaims> JwtValidator::verify_common(
         return {JwtError::InvalidJson};
     }
 
-    has_dup = false;
+    bool has_dup = false;
     if (!check_json_structure(p_val, 1, has_dup)) {
         return {has_dup ? JwtError::DuplicateKey : JwtError::InvalidJson};
     }
@@ -924,11 +939,30 @@ JwtResult<VerifiedJwtClaims> JwtValidator::verify_common(
         exp, has_exp,
         nbf, has_nbf,
         iat, has_iat,
-        alg,
-        std::move(typ),
-        std::move(kid));
+        parsed.alg,
+        parsed.typ,
+        parsed.kid);
 
     return {std::move(verified), JwtError::None};
+}
+
+JwtResult<VerifiedJwtClaims> JwtValidator::verify_common(
+    std::string_view token,
+    std::optional<bool> is_pem_verifier,
+    std::function<JwtError(std::string_view signing_input, std::string_view sig_b64, JwtAlgorithm alg, std::string_view kid)> signature_verifier) const {
+
+    auto parsed = parse_and_validate_header(token, is_pem_verifier);
+    if (!parsed) {
+        return {parsed.error};
+    }
+
+    // Verify signature before parsing claims payload.
+    JwtError sig_err = signature_verifier(parsed->signing_input, parsed->sig_b64, parsed->alg, parsed->kid);
+    if (sig_err != JwtError::None) {
+        return {sig_err};
+    }
+
+    return validate_payload_and_claims(*parsed);
 }
 
 namespace {
@@ -1072,6 +1106,24 @@ JwtError verify_pem_signature(
     return ret == 1 ? JwtError::None : JwtError::SignatureMismatch;
 }
 
+JwtError verify_resolved_key_signature(
+    std::string_view signing_input,
+    std::string_view sig_b64,
+    JwtAlgorithm alg,
+    const std::optional<JwtKeyMaterial> &key_mat) {
+    if (!key_mat || key_mat->key.empty()) {
+        return JwtError::KeyInvalid;
+    }
+    bool is_hmac_alg = (alg == JwtAlgorithm::HS256 || alg == JwtAlgorithm::HS384 || alg == JwtAlgorithm::HS512);
+    if ((key_mat->is_pem && is_hmac_alg) || (!key_mat->is_pem && !is_hmac_alg)) {
+        return JwtError::KeyInvalid;
+    }
+    if (key_mat->is_pem) {
+        return verify_pem_signature(signing_input, sig_b64, alg, key_mat->key);
+    }
+    return verify_hmac_signature(signing_input, sig_b64, alg, key_mat->key);
+}
+
 } // namespace
 
 JwtResult<VerifiedJwtClaims> JwtValidator::verify_hmac(
@@ -1108,18 +1160,33 @@ JwtResult<VerifiedJwtClaims> JwtValidator::verify(
     }
     return verify_common(token, std::nullopt, [&key_resolver](std::string_view signing_input, std::string_view sig_b64, JwtAlgorithm alg, std::string_view kid) -> JwtError {
         auto key_mat = key_resolver(kid, alg);
-        if (!key_mat || key_mat->key.empty()) {
-            return JwtError::KeyInvalid;
-        }
-        bool is_hmac_alg = (alg == JwtAlgorithm::HS256 || alg == JwtAlgorithm::HS384 || alg == JwtAlgorithm::HS512);
-        if ((key_mat->is_pem && is_hmac_alg) || (!key_mat->is_pem && !is_hmac_alg)) {
-            return JwtError::KeyInvalid;
-        }
-        if (key_mat->is_pem) {
-            return verify_pem_signature(signing_input, sig_b64, alg, key_mat->key);
-        }
-        return verify_hmac_signature(signing_input, sig_b64, alg, key_mat->key);
+        return verify_resolved_key_signature(signing_input, sig_b64, alg, key_mat);
     });
+}
+
+coke::Task<JwtResult<VerifiedJwtClaims>> JwtValidator::verify(
+    std::string_view token,
+    std::function<coke::Task<std::optional<JwtKeyMaterial>>(std::string_view kid, JwtAlgorithm alg)> key_resolver) const {
+    return verify_task(std::string(token), std::move(key_resolver));
+}
+
+coke::Task<JwtResult<VerifiedJwtClaims>> JwtValidator::verify_task(
+    std::string token,
+    std::function<coke::Task<std::optional<JwtKeyMaterial>>(std::string_view kid, JwtAlgorithm alg)> key_resolver) const {
+    if (!key_resolver) {
+        co_return JwtResult<VerifiedJwtClaims>{JwtError::KeyInvalid};
+    }
+    auto parsed = parse_and_validate_header(token, std::nullopt);
+    if (!parsed) {
+        co_return JwtResult<VerifiedJwtClaims>{parsed.error};
+    }
+    auto key_mat = co_await key_resolver(parsed->kid, parsed->alg);
+    JwtError sig_err = verify_resolved_key_signature(
+        parsed->signing_input, parsed->sig_b64, parsed->alg, key_mat);
+    if (sig_err != JwtError::None) {
+        co_return JwtResult<VerifiedJwtClaims>{sig_err};
+    }
+    co_return validate_payload_and_claims(*parsed);
 }
 
 // ---------------- BearerAuth Middleware ----------------
@@ -1130,10 +1197,19 @@ const VerifiedJwtClaims* get_jwt_claims(const Context &ctx) noexcept {
 
 namespace {
 
-std::string escape_bearer_realm(std::string_view realm) {
+bool has_header_control_chars(std::string_view s) noexcept {
+    for (unsigned char c : s) {
+        if (c < 0x20 || c == 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string escape_quoted_string(std::string_view raw) {
     std::string out;
-    out.reserve(realm.size() + 2);
-    for (char c : realm) {
+    out.reserve(raw.size() + 2);
+    for (char c : raw) {
         if (c == '"' || c == '\\') {
             out.push_back('\\');
         }
@@ -1142,17 +1218,28 @@ std::string escape_bearer_realm(std::string_view realm) {
     return out;
 }
 
-std::string build_bearer_challenge(std::string_view realm, bool include_error) {
+std::string build_bearer_challenge(
+    std::string_view realm,
+    std::string_view resource_metadata,
+    bool include_error) {
     std::string val = "Bearer";
-    if (!realm.empty()) {
-        val += " realm=\"";
-        val += escape_bearer_realm(realm);
+    bool has_param = false;
+    auto append_param = [&](std::string_view name, std::string_view raw_value) {
+        val += has_param ? ", " : " ";
+        val += name;
+        val += "=\"";
+        val += escape_quoted_string(raw_value);
         val.push_back('"');
-        if (include_error) {
-            val += ", error=\"invalid_token\"";
-        }
-    } else if (include_error) {
-        val += " error=\"invalid_token\"";
+        has_param = true;
+    };
+    if (!realm.empty()) {
+        append_param("realm", realm);
+    }
+    if (!resource_metadata.empty()) {
+        append_param("resource_metadata", resource_metadata);
+    }
+    if (include_error) {
+        append_param("error", "invalid_token");
     }
     return val;
 }
@@ -1213,9 +1300,15 @@ Middleware bearer_auth(BearerAuthConfig config) {
     if (config.header_prefix.empty()) {
         throw std::invalid_argument("BearerAuth: header_prefix must not be empty");
     }
+    if (has_header_control_chars(config.realm)) {
+        throw std::invalid_argument("BearerAuth: realm must not contain control characters");
+    }
+    if (has_header_control_chars(config.resource_metadata)) {
+        throw std::invalid_argument("BearerAuth: resource_metadata must not contain control characters");
+    }
 
-    std::string plain_challenge = build_bearer_challenge(config.realm, false);
-    std::string invalid_token_challenge = build_bearer_challenge(config.realm, true);
+    std::string plain_challenge = build_bearer_challenge(config.realm, config.resource_metadata, false);
+    std::string invalid_token_challenge = build_bearer_challenge(config.realm, config.resource_metadata, true);
 
     return [cfg = std::move(config),
             opaque_mode,
@@ -1320,7 +1413,13 @@ Middleware bearer_auth(BearerAuthConfig config) {
                 co_return;
             }
 
-            if (!cfg.token_verifier(ctx, token)) {
+            bool verified = false;
+            if (cfg.token_verifier.is_task()) {
+                verified = co_await cfg.token_verifier.task_fn()(ctx, token);
+            } else {
+                verified = cfg.token_verifier.sync_fn()(ctx, token);
+            }
+            if (!verified) {
                 handle_unauthorized(JwtError::TokenRejected, true);
                 co_return;
             }
@@ -1335,8 +1434,10 @@ Middleware bearer_auth(BearerAuthConfig config) {
         }
 
         JwtResult<VerifiedJwtClaims> res;
-        if (cfg.key_resolver) {
-            res = cfg.validator.verify(token, cfg.key_resolver);
+        if (cfg.key_resolver.is_task()) {
+            res = co_await cfg.validator.verify(token, cfg.key_resolver.task_fn());
+        } else if (cfg.key_resolver.is_sync()) {
+            res = cfg.validator.verify(token, cfg.key_resolver.sync_fn());
         } else if (cfg.is_pem_key) {
             res = cfg.validator.verify_pem(token, cfg.secret_or_public_key);
         } else {

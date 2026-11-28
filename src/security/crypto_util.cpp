@@ -1,6 +1,7 @@
 #include "security/crypto_util.h"
 #include "http/base64.h"
 
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/pem.h>
@@ -31,11 +32,10 @@ bool CryptoUtil::constant_time_equals(std::string_view a, std::string_view b) no
     if (a.size() != b.size()) {
         return false;
     }
-    unsigned char diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    if (a.empty()) {
+        return true;
     }
-    return diff == 0;
+    return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
 }
 
 bool CryptoUtil::random_bytes(unsigned char *buf, size_t len) {

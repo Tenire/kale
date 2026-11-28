@@ -171,6 +171,11 @@ inline J to_json_value(const T &val, JsonWriteOptions opts) {
             return to_json_value<J>(*val, opts);
         }
         return J(nullptr);
+    } else if constexpr (is_patch_field_v<U>) {
+        if (val.has_value()) {
+            return to_json_value<J>(*val, opts);
+        }
+        return J(nullptr);
     } else if constexpr (is_vector_v<U>) {
         J arr = make_json_array<J>();
         for (const auto &elem : val) {
@@ -197,6 +202,20 @@ inline void write_field(J &obj, const Field &field, const Value &val, JsonWriteO
             if (opts.optional_null == OptionalNullPolicy::EmitNull) {
                 set_json_field(obj, field.key, J(nullptr));
             }
+            return;
+        }
+        using Inner = std::remove_cvref_t<decltype(*val)>;
+        if constexpr (is_json_scalar_v<Inner>) {
+            set_scalar_field<J>(obj, field.key, *val);
+        } else {
+            set_json_field(obj, field.key, to_json_value<J>(*val, opts));
+        }
+    } else if constexpr (is_patch_field_v<U>) {
+        if (val.is_absent()) {
+            return;
+        }
+        if (val.is_null()) {
+            set_json_field(obj, field.key, J(nullptr));
             return;
         }
         using Inner = std::remove_cvref_t<decltype(*val)>;
@@ -357,6 +376,10 @@ inline void dump_json_field(std::string &out,
         if (!value.has_value() && opts.optional_null == OptionalNullPolicy::Omit) {
             return;
         }
+    } else if constexpr (is_patch_field_v<Member>) {
+        if (value.is_absent()) {
+            return;
+        }
     }
     if (!first) {
         out.push_back(',');
@@ -415,6 +438,12 @@ inline void dump_json_value(std::string &out,
     } else if constexpr (std::same_as<V, std::nullptr_t>) {
         out.append("null");
     } else if constexpr (is_optional_v<V>) {
+        if (value.has_value()) {
+            dump_json_value<J>(out, *value, spaces, level, opts);
+        } else {
+            out.append("null");
+        }
+    } else if constexpr (is_patch_field_v<V>) {
         if (value.has_value()) {
             dump_json_value<J>(out, *value, spaces, level, opts);
         } else {

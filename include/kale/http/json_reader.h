@@ -698,6 +698,26 @@ inline void bind_single_field(const JsonReader<J> &reader,
             apply_constraints(field_path, inner, desc.constraints());
         }
         member = std::move(inner);
+    } else if constexpr (is_patch_field_v<MemberT>) {
+        using InnerT = typename is_patch_field<MemberT>::value_type;
+        constexpr bool has_required = tuple_has_required_v<desc_rules_type_t<Desc>>;
+        if (!member_opt.has_value()) {
+            if constexpr (has_required) {
+                throw JsonBindError(std::move(field_path), "present", "required field is missing");
+            }
+            member = MemberT::absent();
+            return;
+        }
+        if (reader.is_null(*member_opt)) {
+            member = MemberT::null();
+            return;
+        }
+        InnerT inner{};
+        bind_value<InnerT, J>(reader, *member_opt, field_path, inner);
+        if constexpr (requires { desc.constraints(); }) {
+            apply_constraints(field_path, inner, desc.constraints());
+        }
+        member = MemberT::value(std::move(inner));
     } else {
         if (!member_opt.has_value()) {
             throw JsonBindError(std::move(field_path), "present", "required field is missing");
@@ -751,6 +771,15 @@ void bind_value(const JsonReader<J> &reader,
             ValueT inner{};
             bind_value<ValueT, J>(reader, handle, path, inner);
             target = std::move(inner);
+        }
+    } else if constexpr (is_patch_field_v<T>) {
+        using ValueT = typename is_patch_field<T>::value_type;
+        if (reader.is_null(handle)) {
+            target = T::null();
+        } else {
+            ValueT inner{};
+            bind_value<ValueT, J>(reader, handle, path, inner);
+            target = T::value(std::move(inner));
         }
     } else if constexpr (is_vector_v<T>) {
         using ElemT = typename is_vector<T>::value_type;

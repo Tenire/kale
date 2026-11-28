@@ -438,6 +438,36 @@ OpenApiDocument generate_openapi(
         }
     }
 
+    // Validate declared security schemes
+    for (const auto &[scheme_name, scheme] : config.security_schemes) {
+        if (scheme_name.empty()) {
+            throw std::invalid_argument("kale::openapi: security scheme name must not be empty");
+        }
+        if (scheme.type == "http") {
+            if (scheme.scheme.empty()) {
+                throw std::invalid_argument("kale::openapi: http security scheme '" + scheme_name +
+                                           "' requires non-empty 'scheme'");
+            }
+        } else if (scheme.type == "apiKey") {
+            if (scheme.name.empty() || scheme.in.empty()) {
+                throw std::invalid_argument("kale::openapi: apiKey security scheme '" + scheme_name +
+                                           "' requires non-empty 'name' and 'in'");
+            }
+            if (scheme.in != "header" && scheme.in != "query" && scheme.in != "cookie") {
+                throw std::invalid_argument("kale::openapi: apiKey security scheme '" + scheme_name +
+                                           "' has invalid 'in' location '" + scheme.in + "'");
+            }
+        } else if (scheme.type == "openIdConnect") {
+            if (scheme.open_id_connect_url.empty()) {
+                throw std::invalid_argument("kale::openapi: openIdConnect security scheme '" + scheme_name +
+                                           "' requires non-empty 'open_id_connect_url'");
+            }
+        } else {
+            throw std::invalid_argument("kale::openapi: unsupported or empty security scheme type '" +
+                                       scheme.type + "' for '" + scheme_name + "'");
+        }
+    }
+
     struct GeneratedOp {
         std::string operation_json;
     };
@@ -458,8 +488,40 @@ OpenApiDocument generate_openapi(
         RouteDoc default_doc;
         const RouteDoc &doc = (doc_it != registry.docs().end()) ? doc_it->second : default_doc;
 
+        if (doc.hidden) {
+            continue;
+        }
+
+        for (const auto &sec_req : doc.security) {
+            for (const auto &[scheme_name, scopes] : sec_req) {
+                (void)scopes;
+                if (!config.security_schemes.contains(scheme_name)) {
+                    throw std::invalid_argument("kale::openapi: route " + std::string(method_to_string(r.method)) +
+                                               " " + r.pattern + " references undeclared security scheme '" +
+                                               scheme_name + "'");
+                }
+            }
+        }
+
         auto norm = normalize_openapi_path(r.pattern);
         std::string method_lower = to_lower_method(r.method);
+
+        for (const auto &pp : doc.path_params) {
+            auto param_it = std::find_if(norm.params.begin(), norm.params.end(),
+                                         [&](const ParsedParam &p) { return p.name == pp.name; });
+            if (param_it == norm.params.end()) {
+                throw std::invalid_argument("kale::openapi: path_param '" + pp.name +
+                                           "' does not match any path parameter in route '" + r.pattern + "'");
+            }
+            if (!pp.description.empty()) {
+                param_it->description = pp.description;
+            }
+            param_it->schema = pp.schema;
+            if (param_it->schema.type.empty()) {
+                param_it->schema.type = "string";
+            }
+            param_it->required = true;
+        }
 
         if (paths_map[norm.openapi_path].contains(method_lower)) {
             throw std::invalid_argument("kale::openapi: duplicate operation registered for " +
@@ -560,6 +622,27 @@ OpenApiDocument generate_openapi(
             }
         }
 
+        for (const auto &hp : doc.header_params) {
+            if (hp.name.empty()) {
+                throw std::invalid_argument("kale::openapi: header_param name must not be empty on route '" +
+                                           r.pattern + "'");
+            }
+            OpenApiSchema h_schema = hp.schema;
+            if (h_schema.type.empty()) {
+                h_schema.type = "string";
+            }
+            std::string h_json = "{";
+            h_json.append("\"name\":").append(escape_json_string(hp.name));
+            h_json.append(",\"in\":\"header\"");
+            h_json.append(",\"required\":").append(hp.required ? "true" : "false");
+            if (!hp.description.empty()) {
+                h_json.append(",\"description\":").append(escape_json_string(hp.description));
+            }
+            h_json.append(",\"schema\":").append(h_schema.dump());
+            h_json.push_back('}');
+            param_objects.push_back(std::move(h_json));
+        }
+
         if (!param_objects.empty()) {
             std::string params_arr = "[";
             for (size_t p = 0; p < param_objects.size(); ++p) {
@@ -586,18 +669,28 @@ OpenApiDocument generate_openapi(
         std::string resp_json = "{";
         if (!doc.responses.empty()) {
             bool resp_first = true;
-            for (const auto &[status_code, resp_pair] : doc.responses) {
+            for (const auto &[status_code, resp_spec] : doc.responses) {
                 if (!resp_first) resp_json.push_back(',');
                 resp_first = false;
-                const auto &[desc, schema_opt] = resp_pair;
                 resp_json.append(escape_json_string(std::to_string(status_code)));
                 resp_json.append(":{");
-                std::string desc_text = !desc.empty() ? desc : ("Status " + std::to_string(status_code));
+                std::string desc_text = !resp_spec.description.empty()
+                                            ? resp_spec.description
+                                            : ("Status " + std::to_string(status_code));
                 resp_json.append("\"description\":").append(escape_json_string(desc_text));
-                if (schema_opt.has_value()) {
-                    resp_json.append(",\"content\":{\"application/json\":{\"schema\":");
-                    resp_json.append(schema_opt->dump());
+                if (resp_spec.schema.has_value()) {
+                    std::string ct = resp_spec.content_type.empty()
+                                         ? "application/json"
+                                         : resp_spec.content_type;
+                    resp_json.append(",\"content\":{");
+                    resp_json.append(escape_json_string(ct));
+                    resp_json.append(":{\"schema\":");
+                    resp_json.append(resp_spec.schema->dump());
                     resp_json.append("}}");
+                } else if (!resp_spec.content_type.empty()) {
+                    resp_json.append(",\"content\":{");
+                    resp_json.append(escape_json_string(resp_spec.content_type));
+                    resp_json.append(":{}}");
                 }
                 resp_json.push_back('}');
             }
@@ -606,6 +699,29 @@ OpenApiDocument generate_openapi(
         }
         resp_json.push_back('}');
         append_op_field("responses", resp_json);
+
+        if (!doc.security.empty()) {
+            std::string sec_arr = "[";
+            for (size_t si = 0; si < doc.security.size(); ++si) {
+                if (si > 0) sec_arr.push_back(',');
+                sec_arr.push_back('{');
+                bool req_first = true;
+                for (const auto &[scheme_name, scopes] : doc.security[si]) {
+                    if (!req_first) sec_arr.push_back(',');
+                    req_first = false;
+                    sec_arr.append(escape_json_string(scheme_name));
+                    sec_arr.append(":[");
+                    for (size_t sci = 0; sci < scopes.size(); ++sci) {
+                        if (sci > 0) sec_arr.push_back(',');
+                        sec_arr.append(escape_json_string(scopes[sci]));
+                    }
+                    sec_arr.push_back(']');
+                }
+                sec_arr.push_back('}');
+            }
+            sec_arr.push_back(']');
+            append_op_field("security", sec_arr);
+        }
 
         op_json.push_back('}');
         paths_map[norm.openapi_path][method_lower] = GeneratedOp{std::move(op_json)};
@@ -638,7 +754,37 @@ OpenApiDocument generate_openapi(
         }
         root.push_back('}');
     }
-    root.append("}}");
+    root.push_back('}');
+
+    if (!config.security_schemes.empty()) {
+        root.append(",\"components\":{\"securitySchemes\":{");
+        bool ss_first = true;
+        for (const auto &[scheme_name, scheme] : config.security_schemes) {
+            if (!ss_first) root.push_back(',');
+            ss_first = false;
+            root.append(escape_json_string(scheme_name));
+            root.append(":{");
+            bool f_first = true;
+            auto append_ss = [&](std::string_view k, std::string_view v) {
+                if (!f_first) root.push_back(',');
+                f_first = false;
+                root.append(escape_json_string(k));
+                root.push_back(':');
+                root.append(escape_json_string(v));
+            };
+            append_ss("type", scheme.type);
+            if (!scheme.description.empty()) append_ss("description", scheme.description);
+            if (!scheme.name.empty()) append_ss("name", scheme.name);
+            if (!scheme.in.empty()) append_ss("in", scheme.in);
+            if (!scheme.scheme.empty()) append_ss("scheme", scheme.scheme);
+            if (!scheme.bearer_format.empty()) append_ss("bearerFormat", scheme.bearer_format);
+            if (!scheme.open_id_connect_url.empty()) append_ss("openIdConnectUrl", scheme.open_id_connect_url);
+            root.push_back('}');
+        }
+        root.append("}}");
+    }
+
+    root.push_back('}');
 
     return OpenApiDocument(std::move(root));
 }

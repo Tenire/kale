@@ -4,9 +4,8 @@
 #include "kale/core/error_response.h"
 #include "kale/core/http_error.h"
 #include "kale/core/http_status.h"
+#include "kale/http/conditional.h"
 
-#include <array>
-#include <cstring>
 #include <limits>
 
 namespace kale {
@@ -58,29 +57,6 @@ bool parse_decimal(std::string_view text, uint64_t &value) noexcept {
 
 bool is_weak_validator(std::string_view tag) noexcept {
     return ascii_istarts_with(tag, "W/");
-}
-
-// Stack buffer keeps HTTP-date parsing allocation-free inside noexcept.
-bool parse_http_date(std::string_view text, std::time_t &out) noexcept {
-    std::array<char, 64> buffer{};
-    if (text.size() >= buffer.size()) return false;
-    std::memcpy(buffer.data(), text.data(), text.size());
-    buffer[text.size()] = '\0';
-
-    struct tm tm_buf{};
-    if (strptime(buffer.data(), "%a, %d %b %Y %H:%M:%S GMT", &tm_buf) != nullptr) {
-        out = timegm(&tm_buf);
-        return true;
-    }
-    if (strptime(buffer.data(), "%A, %d-%b-%y %H:%M:%S GMT", &tm_buf) != nullptr) {
-        out = timegm(&tm_buf);
-        return true;
-    }
-    if (strptime(buffer.data(), "%a %b %e %H:%M:%S %Y", &tm_buf) != nullptr) {
-        out = timegm(&tm_buf);
-        return true;
-    }
-    return false;
 }
 
 } // namespace
@@ -220,10 +196,10 @@ bool evaluate_if_range(std::string_view if_range_header,
         return if_range_header == strong_etag;
     }
 
-    std::time_t if_range_date = 0;
-    if (!parse_http_date(if_range_header, if_range_date)) return false;
+    const auto if_range_date = parse_http_date(if_range_header);
+    if (!if_range_date.has_value()) return false;
     if (!last_modified.has_value()) return false;
-    return *last_modified <= if_range_date;
+    return *last_modified <= *if_range_date;
 }
 
 std::string format_content_range(uint64_t start, uint64_t end, uint64_t total_size) {

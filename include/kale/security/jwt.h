@@ -1,16 +1,22 @@
 #ifndef KALE_JWT_H
 #define KALE_JWT_H
 
+#include "coke/task.h"
 #include "kale/core/context.h"
 #include "kale/core/router.h"
 #include "kale/http/json.h"
 
 #include <chrono>
+#include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace kale {
@@ -290,11 +296,30 @@ public:
         std::string_view token,
         const JwtKeyResolver &key_resolver) const;
 
+    // Verifies token by resolving key material via coroutine after header (alg, typ, kid) validation
+    coke::Task<JwtResult<VerifiedJwtClaims>> verify(
+        std::string_view token,
+        std::function<coke::Task<std::optional<JwtKeyMaterial>>(std::string_view kid, JwtAlgorithm alg)> key_resolver) const;
+
 private:
+    struct ParsedHeader;
+
+    JwtResult<ParsedHeader> parse_and_validate_header(
+        std::string_view token,
+        std::optional<bool> is_pem_verifier) const;
+
+    JwtResult<VerifiedJwtClaims> validate_payload_and_claims(
+        const ParsedHeader &parsed) const;
+
     JwtResult<VerifiedJwtClaims> verify_common(
         std::string_view token,
         std::optional<bool> is_pem_verifier,
         std::function<JwtError(std::string_view signing_input, std::string_view sig_b64, JwtAlgorithm alg, std::string_view kid)> signature_verifier) const;
+
+    coke::Task<JwtResult<VerifiedJwtClaims>> verify_task(
+        std::string token,
+        std::function<coke::Task<std::optional<JwtKeyMaterial>>(std::string_view kid, JwtAlgorithm alg)> key_resolver) const;
+
     std::vector<JwtAlgorithm> allowed_algs_;
     std::optional<std::string> expected_iss_;
     std::optional<std::string> expected_aud_;
@@ -310,24 +335,167 @@ private:
 };
 
 /**
+ * Unified key resolver for BearerAuthConfig accepting either a synchronous
+ * resolver or a coroutine resolver returning coke::Task<std::optional<JwtKeyMaterial>>.
+ */
+class BearerKeyResolver {
+public:
+    using SyncFn = JwtKeyResolver;
+    using TaskFn = std::function<coke::Task<std::optional<JwtKeyMaterial>>(std::string_view kid, JwtAlgorithm alg)>;
+    using Storage = std::variant<std::monostate, SyncFn, TaskFn>;
+
+    BearerKeyResolver() noexcept = default;
+    BearerKeyResolver(std::nullptr_t) noexcept {}
+
+    /* implicit */ BearerKeyResolver(SyncFn fn) {
+        if (fn) {
+            storage_ = std::move(fn);
+        }
+    }
+
+    /* implicit */ BearerKeyResolver(TaskFn fn) {
+        if (fn) {
+            storage_ = std::move(fn);
+        }
+    }
+
+    template <typename F>
+        requires (!std::same_as<std::remove_cvref_t<F>, BearerKeyResolver> &&
+                  !std::same_as<std::remove_cvref_t<F>, SyncFn> &&
+                  !std::same_as<std::remove_cvref_t<F>, TaskFn> &&
+                  !std::same_as<std::remove_cvref_t<F>, std::nullptr_t> &&
+                  std::invocable<std::decay_t<F>&, std::string_view, JwtAlgorithm> &&
+                  !is_coke_task_v<std::invoke_result_t<std::decay_t<F>&, std::string_view, JwtAlgorithm>> &&
+                  std::is_invocable_r_v<std::optional<JwtKeyMaterial>, std::decay_t<F>&, std::string_view, JwtAlgorithm>)
+    /* implicit */ BearerKeyResolver(F &&f)
+        : BearerKeyResolver(SyncFn(std::forward<F>(f))) {}
+
+    template <typename F>
+        requires (!std::same_as<std::remove_cvref_t<F>, BearerKeyResolver> &&
+                  !std::same_as<std::remove_cvref_t<F>, SyncFn> &&
+                  !std::same_as<std::remove_cvref_t<F>, TaskFn> &&
+                  !std::same_as<std::remove_cvref_t<F>, std::nullptr_t> &&
+                  std::invocable<std::decay_t<F>&, std::string_view, JwtAlgorithm> &&
+                  std::same_as<std::remove_cvref_t<std::invoke_result_t<std::decay_t<F>&, std::string_view, JwtAlgorithm>>,
+                               coke::Task<std::optional<JwtKeyMaterial>>>)
+    /* implicit */ BearerKeyResolver(F &&f)
+        : BearerKeyResolver(TaskFn(std::forward<F>(f))) {}
+
+    bool is_sync() const noexcept {
+        return std::holds_alternative<SyncFn>(storage_) && bool(std::get<SyncFn>(storage_));
+    }
+
+    bool is_task() const noexcept {
+        return std::holds_alternative<TaskFn>(storage_) && bool(std::get<TaskFn>(storage_));
+    }
+
+    explicit operator bool() const noexcept {
+        return is_sync() || is_task();
+    }
+
+    const SyncFn& sync_fn() const {
+        return std::get<SyncFn>(storage_);
+    }
+
+    const TaskFn& task_fn() const {
+        return std::get<TaskFn>(storage_);
+    }
+
+private:
+    Storage storage_{std::monostate{}};
+};
+
+/**
+ * Unified opaque bearer token verifier for BearerAuthConfig accepting either
+ * a synchronous callable or a coroutine callable returning coke::Task<bool>.
+ */
+class BearerTokenVerifier {
+public:
+    using SyncFn = std::function<bool(Context &ctx, std::string_view token)>;
+    using TaskFn = std::function<coke::Task<bool>(Context &ctx, std::string_view token)>;
+    using Storage = std::variant<std::monostate, SyncFn, TaskFn>;
+
+    BearerTokenVerifier() noexcept = default;
+    BearerTokenVerifier(std::nullptr_t) noexcept {}
+
+    /* implicit */ BearerTokenVerifier(SyncFn fn) {
+        if (fn) {
+            storage_ = std::move(fn);
+        }
+    }
+
+    /* implicit */ BearerTokenVerifier(TaskFn fn) {
+        if (fn) {
+            storage_ = std::move(fn);
+        }
+    }
+
+    template <typename F>
+        requires (!std::same_as<std::remove_cvref_t<F>, BearerTokenVerifier> &&
+                  !std::same_as<std::remove_cvref_t<F>, SyncFn> &&
+                  !std::same_as<std::remove_cvref_t<F>, TaskFn> &&
+                  !std::same_as<std::remove_cvref_t<F>, std::nullptr_t> &&
+                  std::invocable<std::decay_t<F>&, Context&, std::string_view> &&
+                  !is_coke_task_v<std::invoke_result_t<std::decay_t<F>&, Context&, std::string_view>> &&
+                  std::is_invocable_r_v<bool, std::decay_t<F>&, Context&, std::string_view>)
+    /* implicit */ BearerTokenVerifier(F &&f)
+        : BearerTokenVerifier(SyncFn(std::forward<F>(f))) {}
+
+    template <typename F>
+        requires (!std::same_as<std::remove_cvref_t<F>, BearerTokenVerifier> &&
+                  !std::same_as<std::remove_cvref_t<F>, SyncFn> &&
+                  !std::same_as<std::remove_cvref_t<F>, TaskFn> &&
+                  !std::same_as<std::remove_cvref_t<F>, std::nullptr_t> &&
+                  std::invocable<std::decay_t<F>&, Context&, std::string_view> &&
+                  std::same_as<std::remove_cvref_t<std::invoke_result_t<std::decay_t<F>&, Context&, std::string_view>>,
+                               coke::Task<bool>>)
+    /* implicit */ BearerTokenVerifier(F &&f)
+        : BearerTokenVerifier(TaskFn(std::forward<F>(f))) {}
+
+    bool is_sync() const noexcept {
+        return std::holds_alternative<SyncFn>(storage_) && bool(std::get<SyncFn>(storage_));
+    }
+
+    bool is_task() const noexcept {
+        return std::holds_alternative<TaskFn>(storage_) && bool(std::get<TaskFn>(storage_));
+    }
+
+    explicit operator bool() const noexcept {
+        return is_sync() || is_task();
+    }
+
+    const SyncFn& sync_fn() const {
+        return std::get<SyncFn>(storage_);
+    }
+
+    const TaskFn& task_fn() const {
+        return std::get<TaskFn>(storage_);
+    }
+
+private:
+    Storage storage_{std::monostate{}};
+};
+
+/**
  * Bearer authentication middleware configuration.
  */
 struct BearerAuthConfig {
     JwtValidator validator;
     std::string secret_or_public_key;
     bool is_pem_key{false}; // false: HMAC secret; true: PEM Public Key
-    JwtKeyResolver key_resolver{};
+    BearerKeyResolver key_resolver{};
 
     std::string header_name{"Authorization"};
     std::string header_prefix{"Bearer "};
     std::string realm;
+    std::string resource_metadata;
     std::vector<std::string> skip_paths;
 
     // Optional custom unauthorized response handler
     std::function<void(Context &ctx, JwtError err)> on_unauthorized;
 
-    // Optional synchronous opaque bearer token verifier (replaces JWT verification when set)
-    std::function<bool(const Context &ctx, std::string_view token)> token_verifier;
+    // Optional opaque bearer token verifier (replaces JWT verification when set)
+    BearerTokenVerifier token_verifier{};
 };
 
 /**

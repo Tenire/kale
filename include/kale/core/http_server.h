@@ -1,10 +1,13 @@
 #ifndef KALE_CORE_HTTP_SERVER_H
 #define KALE_CORE_HTTP_SERVER_H
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -210,13 +213,15 @@ public:
         router_.list_routes(os);
     }
 
+    // Only one caller may wait for a given shutdown; shutdown may run concurrently with that waiter.
     int start(unsigned short port);
     int start(const char *host, unsigned short port);
     int start(int family, const char *host, unsigned short port, const char *cert_file = nullptr, const char *key_file = nullptr);
+    void shutdown();
     void stop();
     void wait_finish();
 
-    bool is_running() const noexcept { return is_running_; }
+    bool is_running() const noexcept { return state_.load(std::memory_order_acquire) == LifecycleState::Running; }
     bool is_ssl() const noexcept { return is_ssl_; }
     size_t conn_count() const noexcept;
     long long uptime_seconds() const noexcept;
@@ -225,6 +230,8 @@ public:
     const Router &router() const noexcept { return router_; }
 
 private:
+    enum class LifecycleState : uint8_t { Idle, Running, Draining };
+
     coke::Task<void> process(ServerContext ctx);
     void apply_conn_governance(Context &ctx);
     void print_banner() const;
@@ -237,7 +244,9 @@ private:
 
     std::unique_ptr<coke::BasicServer<protocol::HttpRequest, protocol::HttpResponse>> server_;
     std::chrono::steady_clock::time_point start_time_;
-    bool is_running_{false};
+    std::atomic<LifecycleState> state_{LifecycleState::Idle};
+    std::mutex state_mutex_;
+    bool waiting_{false};
     bool is_ssl_{false};
 };
 

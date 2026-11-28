@@ -58,6 +58,10 @@ int HttpServer::start(int family, const char *host, unsigned short port, const c
     if (!server_) {
         return -1;
     }
+    std::lock_guard<std::mutex> state_lock(state_mutex_);
+    if (state_.load(std::memory_order_relaxed) != LifecycleState::Idle) {
+        return -1;
+    }
     int ret = 0;
     if (cert_file && key_file) {
         ret = server_->start(family, host, port, cert_file, key_file);
@@ -70,9 +74,9 @@ int HttpServer::start(int family, const char *host, unsigned short port, const c
         params_.error_policy.logger = params_.logger;
     }
     if (ret == 0) {
-        is_running_ = true;
         is_ssl_ = (cert_file != nullptr && key_file != nullptr);
         start_time_ = std::chrono::steady_clock::now();
+        state_.store(LifecycleState::Running, std::memory_order_release);
         if (params_.logger.enabled(LogLevel::Info)) {
             params_.logger.log(LogLevel::Info, "http_server",
                 "Server started on " + listen_host() + ":" + std::to_string(listen_port()));
@@ -82,14 +86,18 @@ int HttpServer::start(int family, const char *host, unsigned short port, const c
     return ret;
 }
 
-void HttpServer::stop() {
-    if (is_running_ && server_) {
-        if (params_.logger.enabled(LogLevel::Info)) {
-            params_.logger.log(LogLevel::Info, "http_server", "Server stopped");
-        }
-        is_running_ = false;
-        server_->stop();
+void HttpServer::shutdown() {
+    std::lock_guard<std::mutex> state_lock(state_mutex_);
+    if (state_.load(std::memory_order_relaxed) != LifecycleState::Running || !server_) {
+        return;
     }
+    server_->shutdown();
+    state_.store(LifecycleState::Draining, std::memory_order_release);
+}
+
+void HttpServer::stop() {
+    shutdown();
+    wait_finish();
 }
 
 void HttpServer::print_banner() const {
@@ -149,9 +157,21 @@ std::string HttpServer::listen_host() const {
 }
 
 void HttpServer::wait_finish() {
-    if (server_) {
-        server_->wait_finish();
-        is_running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (state_.load(std::memory_order_relaxed) == LifecycleState::Idle || waiting_) {
+            return;
+        }
+        waiting_ = true;
+    }
+    server_->wait_finish();
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        waiting_ = false;
+        state_.store(LifecycleState::Idle, std::memory_order_release);
+    }
+    if (params_.logger.enabled(LogLevel::Info)) {
+        params_.logger.log(LogLevel::Info, "http_server", "Server stopped");
     }
 }
 
@@ -160,27 +180,23 @@ size_t HttpServer::conn_count() const noexcept {
 }
 
 long long HttpServer::uptime_seconds() const noexcept {
-    if (!is_running_) return 0;
+    if (state_.load(std::memory_order_acquire) != LifecycleState::Running) return 0;
     auto now = std::chrono::steady_clock::now();
     return std::chrono::duration_cast<std::chrono::seconds>(now - start_time_).count();
 }
 
 void HttpServer::apply_conn_governance(Context &ctx) {
     if (!params_.connection_governance) return;
-    bool should_close = false;
+
     auto *task = ctx.coke_context().get_task();
     if (!task) return;
 
-    if (params_.max_requests_per_connection > 0 &&
-        task->get_task_seq() >= static_cast<long long>(params_.max_requests_per_connection - 1)) {
-        should_close = true;
-    }
-    if (server_ && params_.high_watermark_ratio > 0.0 && params_.high_watermark_ratio <= 1.0) {
+    bool should_close = params_.max_requests_per_connection > 0 &&
+        task->get_task_seq() >= static_cast<long long>(params_.max_requests_per_connection - 1);
+    if (!should_close && server_ && params_.high_watermark_ratio > 0.0 && params_.high_watermark_ratio <= 1.0) {
         size_t max_conns = params_.max_connections > 0 ? params_.max_connections : 2000;
         size_t threshold = static_cast<size_t>(max_conns * params_.high_watermark_ratio);
-        if (server_->get_conn_count() >= threshold) {
-            should_close = true;
-        }
+        should_close = server_->get_conn_count() >= threshold;
     }
 
     if (should_close) {

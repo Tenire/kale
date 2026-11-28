@@ -6,6 +6,7 @@
 #ifndef KALE_SECURITY_H
 #define KALE_SECURITY_H
 
+#include <kale/security/crypto.h>
 #include <kale/security/csrf.h>
 #include <kale/security/evp_checksum.h>
 #include <kale/security/jwt.h>

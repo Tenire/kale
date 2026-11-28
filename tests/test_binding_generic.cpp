@@ -16,6 +16,7 @@
 #include "kale/http/field_desc.h"
 #include "kale/http/json_reader.h"
 #include "kale/http/json_writer.h"
+#include "kale/http/validator.h"
 #include "kale/core/context.h"
 #include "kale/core/http_server.h"
 #include "kale/core/http_util.h"
@@ -1590,6 +1591,162 @@ TEST_CASE("Direct DTO writer: default bind_json<DTO> and zero-DOM dump_json") {
     pretty_raw_dto.payload = kale::Json::Object{{"nested", kale::Json::Array{1, 2}}};
     const std::string pretty_raw = kale::dump_json(pretty_raw_dto, 2);
     CHECK(pretty_raw.find("  \"payload\": {\n    \"nested\": [\n      1,\n      2\n    ]\n  }") != std::string::npos);
+}
+
+TEST_CASE("PatchField<T>: tri-state value semantics, binding, constraints, and serialization") {
+    SUBCASE("Value semantics, constructors, accessors, and equality") {
+        kale::PatchField<std::string> a;
+        CHECK(a.is_absent());
+        CHECK_FALSE(a.is_null());
+        CHECK_FALSE(a.has_value());
+        CHECK_FALSE(a.is_present());
+        CHECK_THROWS_AS((void)a.value(), std::bad_optional_access);
+        CHECK_EQ(a.value_or("fallback"), "fallback");
+
+        kale::PatchField<std::string> n(nullptr);
+        CHECK_FALSE(n.is_absent());
+        CHECK(n.is_null());
+        CHECK_FALSE(n.has_value());
+        CHECK(n.is_present());
+        CHECK_THROWS_AS((void)n.value(), std::bad_optional_access);
+        CHECK_EQ(n.value_or("fallback"), "fallback");
+
+        kale::PatchField<std::string> v = "hello";
+        CHECK_FALSE(v.is_absent());
+        CHECK_FALSE(v.is_null());
+        CHECK(v.has_value());
+        CHECK(v.is_present());
+        CHECK_EQ(*v, "hello");
+        CHECK_EQ(v.value(), "hello");
+        CHECK_EQ(v->size(), 5u);
+        CHECK_EQ(v.value_or("fallback"), "hello");
+
+        auto v_copy = v;
+        CHECK_EQ(v_copy, v);
+        CHECK_NE(a, n);
+        CHECK_NE(n, v);
+        CHECK_NE(a, v);
+        CHECK_EQ(a, kale::PatchField<std::string>::absent());
+        CHECK_EQ(n, kale::PatchField<std::string>::null());
+        CHECK_EQ(v, kale::PatchField<std::string>::value("hello"));
+
+        v_copy = nullptr;
+        CHECK(v_copy.is_null());
+        CHECK_EQ(v_copy, n);
+    }
+
+    struct PatchUserDTO {
+        kale::PatchField<std::string> name;
+        kale::PatchField<std::string> bio;
+        kale::PatchField<int> age;
+        kale::PatchField<GenericItemDTO> item;
+        std::vector<kale::PatchField<int>> scores;
+
+        KALE_BIND(
+            KALE_FIELD(name, kale::rules::min_len(3)),
+            KALE_FIELD(bio),
+            KALE_FIELD(age, kale::rules::gte(0)),
+            KALE_FIELD(item),
+            KALE_FIELD(scores)
+        )
+    };
+
+    struct RequiredPatchDTO {
+        kale::PatchField<std::string> token;
+
+        KALE_BIND(
+            KALE_FIELD(token, kale::rules::required(), kale::rules::min_len(4))
+        )
+    };
+
+    auto has_key = []<typename J>(const J &obj, std::string_view key) -> bool {
+        if constexpr (requires { obj.has(key); }) {
+            return obj.has(key);
+        } else {
+            return obj.contains(std::string(key));
+        }
+    };
+
+    auto run_test = [&]<typename J>() {
+        // 1. Bind tri-state: name=Value, bio=Null, age=Absent, item=Value, scores=[1, null, 3]
+        const std::string payload = R"({
+            "name": "Alice",
+            "bio": null,
+            "item": {"title": "Badge", "code": 7},
+            "scores": [1, null, 3]
+        })";
+        auto dto = kale::bind_json<PatchUserDTO, J>(payload);
+        CHECK(dto.name.has_value());
+        CHECK_EQ(*dto.name, "Alice");
+        CHECK(dto.bio.is_null());
+        CHECK(dto.bio.is_present());
+        CHECK(dto.age.is_absent());
+        CHECK_FALSE(dto.age.is_present());
+        REQUIRE(dto.item.has_value());
+        CHECK_EQ(dto.item->title, "Badge");
+        CHECK_EQ(dto.item->code, 7);
+        REQUIRE_EQ(dto.scores.size(), 3u);
+        CHECK_EQ(dto.scores[0], kale::PatchField<int>::value(1));
+        CHECK(dto.scores[1].is_null());
+        CHECK_EQ(dto.scores[2], kale::PatchField<int>::value(3));
+
+        // 2. Constraints enforced on non-null Value
+        CHECK_THROWS_AS((kale::bind_json<PatchUserDTO, J>(R"({"name":"ab","scores":[]})")), kale::JsonBindError);
+        CHECK_THROWS_AS((kale::bind_json<PatchUserDTO, J>(R"({"age":-5,"scores":[]})")), kale::JsonBindError);
+
+        // 3. rules::required() on PatchField: missing throws, explicit null succeeds as Null, valid succeeds as Value
+        try {
+            (void)kale::bind_json<RequiredPatchDTO, J>(R"({})");
+            FAIL("Expected JsonBindError for missing required PatchField");
+        } catch (const kale::JsonBindError &e) {
+            CHECK_EQ(e.field(), "token");
+            CHECK_EQ(e.expected(), "present");
+            CHECK_EQ(e.reason(), "required field is missing");
+        }
+
+        auto req_null = kale::bind_json<RequiredPatchDTO, J>(R"({"token": null})");
+        CHECK(req_null.token.is_null());
+
+        auto req_val = kale::bind_json<RequiredPatchDTO, J>(R"({"token": "abcd"})");
+        CHECK(req_val.token.has_value());
+        CHECK_EQ(*req_val.token, "abcd");
+
+        CHECK_THROWS_AS((kale::bind_json<RequiredPatchDTO, J>(R"({"token": "ab"})")), kale::JsonBindError);
+
+        // 4. Serialization: Absent is ALWAYS omitted (even with EmitNull); Null ALWAYS emits null (even with Omit)
+        for (auto policy : {kale::OptionalNullPolicy::Omit, kale::OptionalNullPolicy::EmitNull}) {
+            const kale::JsonWriteOptions opts{.optional_null = policy};
+            J dom = kale::to_json<PatchUserDTO, J>(dto, opts);
+            CHECK(has_key(dom, "name"));
+            CHECK_EQ(dom["name"].template get<std::string>(), "Alice");
+            CHECK(has_key(dom, "bio"));
+            CHECK(dom["bio"].is_null());
+            CHECK_FALSE(has_key(dom, "age"));
+            CHECK(has_key(dom, "item"));
+            CHECK_EQ(dom["item"]["title"].template get<std::string>(), "Badge");
+            REQUIRE_EQ(dom["scores"].size(), 3u);
+            CHECK_EQ(dom["scores"][0].template get<int>(), 1);
+            CHECK(dom["scores"][1].is_null());
+            CHECK_EQ(dom["scores"][2].template get<int>(), 3);
+
+            const std::string dumped = kale::dump_json<PatchUserDTO, J>(dto, opts);
+            auto reparsed = kale::bind_json<PatchUserDTO, J>(dumped);
+            CHECK_EQ(reparsed.name, dto.name);
+            CHECK_EQ(reparsed.bio, dto.bio);
+            CHECK_EQ(reparsed.age, dto.age);
+            REQUIRE(reparsed.item.has_value());
+            CHECK_EQ(reparsed.item->title, "Badge");
+            CHECK_EQ(reparsed.item->code, 7);
+            CHECK_EQ(reparsed.scores, dto.scores);
+        }
+    };
+
+    SUBCASE("kale::Json") {
+        run_test.template operator()<kale::Json>();
+    }
+    SUBCASE("nlohmann::json") {
+        run_test.template operator()<nlohmann::json>();
+    }
 }
 
 } // TEST_SUITE("generic_binding")

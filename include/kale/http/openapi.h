@@ -28,11 +28,71 @@ enum class UndocumentedRoutePolicy {
     Exclude
 };
 
+struct OpenApiSecurityScheme {
+    std::string type{};
+    std::string description{};
+    std::string name{};
+    std::string in{};
+    std::string scheme{};
+    std::string bearer_format{};
+    std::string open_id_connect_url{};
+
+    static OpenApiSecurityScheme http_bearer(std::string bearer_format = "",
+                                             std::string description = "") {
+        OpenApiSecurityScheme s;
+        s.type = "http";
+        s.scheme = "bearer";
+        s.bearer_format = std::move(bearer_format);
+        s.description = std::move(description);
+        return s;
+    }
+
+    static OpenApiSecurityScheme api_key_header(std::string name,
+                                                std::string description = "") {
+        OpenApiSecurityScheme s;
+        s.type = "apiKey";
+        s.name = std::move(name);
+        s.in = "header";
+        s.description = std::move(description);
+        return s;
+    }
+
+    static OpenApiSecurityScheme api_key_cookie(std::string name,
+                                                std::string description = "") {
+        OpenApiSecurityScheme s;
+        s.type = "apiKey";
+        s.name = std::move(name);
+        s.in = "cookie";
+        s.description = std::move(description);
+        return s;
+    }
+
+    static OpenApiSecurityScheme api_key_query(std::string name,
+                                               std::string description = "") {
+        OpenApiSecurityScheme s;
+        s.type = "apiKey";
+        s.name = std::move(name);
+        s.in = "query";
+        s.description = std::move(description);
+        return s;
+    }
+
+    static OpenApiSecurityScheme open_id_connect(std::string url,
+                                                 std::string description = "") {
+        OpenApiSecurityScheme s;
+        s.type = "openIdConnect";
+        s.open_id_connect_url = std::move(url);
+        s.description = std::move(description);
+        return s;
+    }
+};
+
 struct OpenApiConfig {
     std::string title{"Kale Application API"};
     std::string version{"1.0.0"};
-    std::string description;
+    std::string description{};
     UndocumentedRoutePolicy undocumented_policy{UndocumentedRoutePolicy::GenerateDefault};
+    std::map<std::string, OpenApiSecurityScheme> security_schemes{};
 };
 
 struct NumericBound {
@@ -246,6 +306,13 @@ struct OpenApiSchema {
     OpenApiSchema(OpenApiSchema &&other) noexcept;
     OpenApiSchema &operator=(OpenApiSchema &&other) noexcept;
 
+    static OpenApiSchema binary() {
+        OpenApiSchema s;
+        s.type = "string";
+        s.format = "binary";
+        return s;
+    }
+
     std::string dump(int indent = 0) const;
 };
 
@@ -365,6 +432,10 @@ OpenApiSchema reflect_type_schema(std::vector<const std::type_info*> &visited) {
         } else {
             s.format = "double";
         }
+    } else if constexpr (is_patch_field_v<Bare>) {
+        using Inner = typename is_patch_field<Bare>::value_type;
+        s = reflect_type_schema<Inner>(visited);
+        s.nullable = true;
     } else if constexpr (is_vector_v<Bare>) {
         s.type = "array";
         using Elem = typename is_vector<Bare>::value_type;
@@ -487,6 +558,24 @@ void reflect_field(OpenApiSchema &schema, const Field &field, std::vector<const 
         if (is_field_required) {
             schema.required.push_back(key);
         }
+    } else if constexpr (is_patch_field_v<MemberType>) {
+        using InnerType = typename is_patch_field<MemberType>::value_type;
+        OpenApiSchema field_schema = reflect_type_schema<InnerType>(visited);
+        field_schema.nullable = true;
+        bool is_field_required = false;
+
+        std::apply([&](const auto &...rule) {
+            (apply_rule_to_schema<InnerType>(field_schema, is_field_required, key, rule), ...);
+        }, field.constraints());
+
+        // PatchField accepts explicit JSON null even when rules::required() requires key presence.
+        field_schema.nullable = true;
+
+        check_boundary_consistency(field_schema.minimum, field_schema.maximum, key);
+        schema.properties[key] = std::move(field_schema);
+        if (is_field_required) {
+            schema.required.push_back(key);
+        }
     } else {
         using InnerType = MemberType;
         OpenApiSchema field_schema = reflect_type_schema<InnerType>(visited);
@@ -531,11 +620,25 @@ inline OpenApiSchema reflect_schema() {
     return reflect_schema_impl<DTO>(visited);
 }
 
+struct OpenApiResponseSpec {
+    std::string description{};
+    std::string content_type{};
+    std::optional<OpenApiSchema> schema{};
+};
+
+struct OpenApiParamDoc {
+    std::string name{};
+    std::string description{};
+    bool required{false};
+    OpenApiSchema schema{};
+};
+
 struct RouteDoc {
     std::string summary;
     std::string description;
     std::string operation_id;
     std::vector<std::string> tags;
+    bool hidden{false};
 
     std::optional<OpenApiSchema> request_body;
     std::string request_body_description;
@@ -543,12 +646,67 @@ struct RouteDoc {
     bool request_body_required{true};
 
     std::optional<OpenApiSchema> query_params;
-    std::map<int, std::pair<std::string, std::optional<OpenApiSchema>>> responses;
+    std::vector<OpenApiParamDoc> path_params;
+    std::vector<OpenApiParamDoc> header_params;
+    std::map<int, OpenApiResponseSpec> responses;
+    std::vector<std::map<std::string, std::vector<std::string>>> security;
 
     RouteDoc &set_summary(std::string s) { summary = std::move(s); return *this; }
     RouteDoc &set_description(std::string d) { description = std::move(d); return *this; }
     RouteDoc &set_operation_id(std::string id) { operation_id = std::move(id); return *this; }
     RouteDoc &add_tag(std::string t) { tags.push_back(std::move(t)); return *this; }
+    RouteDoc &set_hidden(bool h = true) { hidden = h; return *this; }
+
+    RouteDoc &add_security(std::string scheme_name, std::vector<std::string> scopes = {}) {
+        std::map<std::string, std::vector<std::string>> req;
+        req.emplace(std::move(scheme_name), std::move(scopes));
+        security.push_back(std::move(req));
+        return *this;
+    }
+
+    RouteDoc &add_security_requirement(std::map<std::string, std::vector<std::string>> req) {
+        security.push_back(std::move(req));
+        return *this;
+    }
+
+    RouteDoc &path_param(std::string name,
+                         std::string desc,
+                         std::optional<OpenApiSchema> schema = std::nullopt) {
+        OpenApiParamDoc p;
+        p.name = std::move(name);
+        p.description = std::move(desc);
+        p.required = true;
+        if (schema.has_value()) {
+            p.schema = std::move(*schema);
+            if (p.schema.type.empty()) {
+                p.schema.type = "string";
+            }
+        } else {
+            p.schema.type = "string";
+        }
+        path_params.push_back(std::move(p));
+        return *this;
+    }
+
+    RouteDoc &header_param(std::string name,
+                           std::string desc = "",
+                           bool required = false,
+                           std::optional<OpenApiSchema> schema = std::nullopt) {
+        OpenApiParamDoc p;
+        p.name = std::move(name);
+        p.description = std::move(desc);
+        p.required = required;
+        if (schema.has_value()) {
+            p.schema = std::move(*schema);
+            if (p.schema.type.empty()) {
+                p.schema.type = "string";
+            }
+        } else {
+            p.schema.type = "string";
+        }
+        header_params.push_back(std::move(p));
+        return *this;
+    }
 
     template <typename DTO>
         requires HasKaleFields<DTO>
@@ -569,24 +727,45 @@ struct RouteDoc {
 
     template <typename DTO>
         requires HasKaleFields<DTO>
-    RouteDoc &response(int status, std::string desc = "") {
-        responses[status] = {std::move(desc), reflect_schema<DTO>()};
+    RouteDoc &response(int status,
+                       std::string desc = "",
+                       std::string content_type = "application/json") {
+        responses[status] = OpenApiResponseSpec{
+            std::move(desc), std::move(content_type), reflect_schema<DTO>()};
         return *this;
     }
 
     RouteDoc &response(int status, std::string desc) {
-        responses[status] = {std::move(desc), std::nullopt};
+        responses[status] = OpenApiResponseSpec{std::move(desc), {}, std::nullopt};
+        return *this;
+    }
+
+    RouteDoc &response(int status,
+                       std::string desc,
+                       std::string content_type,
+                       std::optional<OpenApiSchema> schema = std::nullopt) {
+        responses[status] = OpenApiResponseSpec{
+            std::move(desc), std::move(content_type), std::move(schema)};
         return *this;
     }
 
     template <typename DTO>
         requires HasKaleFields<DTO>
-    RouteDoc &response(HttpStatus status, std::string desc = "") {
-        return response<DTO>(to_status_code(status), std::move(desc));
+    RouteDoc &response(HttpStatus status,
+                       std::string desc = "",
+                       std::string content_type = "application/json") {
+        return response<DTO>(to_status_code(status), std::move(desc), std::move(content_type));
     }
 
     RouteDoc &response(HttpStatus status, std::string desc) {
         return response(to_status_code(status), std::move(desc));
+    }
+
+    RouteDoc &response(HttpStatus status,
+                       std::string desc,
+                       std::string content_type,
+                       std::optional<OpenApiSchema> schema = std::nullopt) {
+        return response(to_status_code(status), std::move(desc), std::move(content_type), std::move(schema));
     }
 };
 

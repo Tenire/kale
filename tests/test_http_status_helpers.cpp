@@ -77,20 +77,20 @@ TEST_CASE("RouteDoc::response accepts HttpStatus and int without ambiguity") {
        .response(422, "validation int");
 
     REQUIRE_EQ(doc.responses.count(201), 1u);
-    CHECK_EQ(doc.responses.at(201).first, "created int");
-    REQUIRE(doc.responses.at(201).second.has_value());
+    CHECK_EQ(doc.responses.at(201).description, "created int");
+    REQUIRE(doc.responses.at(201).schema.has_value());
 
     REQUIRE_EQ(doc.responses.count(200), 1u);
-    CHECK_EQ(doc.responses.at(200).first, "");
-    REQUIRE(doc.responses.at(200).second.has_value());
+    CHECK_EQ(doc.responses.at(200).description, "");
+    REQUIRE(doc.responses.at(200).schema.has_value());
 
     REQUIRE_EQ(doc.responses.count(404), 1u);
-    CHECK_EQ(doc.responses.at(404).first, "missing");
-    CHECK_FALSE(doc.responses.at(404).second.has_value());
+    CHECK_EQ(doc.responses.at(404).description, "missing");
+    CHECK_FALSE(doc.responses.at(404).schema.has_value());
 
     REQUIRE_EQ(doc.responses.count(422), 1u);
-    CHECK_EQ(doc.responses.at(422).first, "validation int");
-    CHECK_FALSE(doc.responses.at(422).second.has_value());
+    CHECK_EQ(doc.responses.at(422).description, "validation int");
+    CHECK_FALSE(doc.responses.at(422).schema.has_value());
 }
 
 TEST_CASE("PrometheusRegistry::observe accepts HttpStatus and int without ambiguity") {

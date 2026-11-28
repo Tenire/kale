@@ -6,6 +6,7 @@
 #ifndef KALE_HTTP_H
 #define KALE_HTTP_H
 
+#include <kale/http/conditional.h>
 #include <kale/http/content_disposition.h>
 #include <kale/http/file_cache.h>
 #include <kale/http/file_response.h>

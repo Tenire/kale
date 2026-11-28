@@ -1,6 +1,7 @@
 #include "doctest/doctest.h"
 
 #include "coke/http/http_client.h"
+#include "coke/sleep.h"
 #include "coke/wait.h"
 #include "kale/core/http_error.h"
 #include "kale/core/http_server.h"
@@ -1491,5 +1492,273 @@ TEST_CASE("bearer_auth emits structured ErrorEvent diagnostics without leaking t
     CHECK_EQ(events[5].error_code, "UNAUTHORIZED");
     CHECK_EQ(events[5].source, "bearer_auth");
     CHECK_EQ(events[5].reason, "missing_token");
+}
+
+TEST_CASE("JwtValidator::verify coroutine overload, anti-confusion, and temporary lifetime safety") {
+    const std::string key_a = "coro-key-a-secret-must-be-at-least-32-bytes!";
+    const std::string key_b = "coro-key-b-secret-must-be-at-least-32-bytes!";
+    auto ed_keys = generate_ed25519_keypair();
+
+    kale::JwtClaims claims;
+    claims.set_issuer("coro-iss")
+          .set_subject("coro-user")
+          .set_expires_at(1750003600);
+
+    auto tok_hmac = kale::JwtSigner::sign_hmac(claims, key_a, kale::JwtAlgorithm::HS256, "hmac-k1");
+    auto tok_ed = kale::JwtSigner::sign_pem(claims, ed_keys.private_key_pem, kale::JwtAlgorithm::Ed25519, "ed-k1");
+    auto tok_unknown = kale::JwtSigner::sign_hmac(claims, key_a, kale::JwtAlgorithm::HS256, "missing-k");
+    REQUIRE(tok_hmac.has_value());
+    REQUIRE(tok_ed.has_value());
+    REQUIRE(tok_unknown.has_value());
+
+    kale::JwtClaims expired_claims;
+    expired_claims.set_issuer("coro-iss")
+                  .set_subject("coro-user")
+                  .set_expires_at(1749990000);
+    auto tok_expired = kale::JwtSigner::sign_hmac(expired_claims, key_a, kale::JwtAlgorithm::HS256, "hmac-k1");
+    REQUIRE(tok_expired.has_value());
+
+    kale::JwtValidator validator;
+    validator.allow_algorithms({kale::JwtAlgorithm::HS256, kale::JwtAlgorithm::Ed25519})
+             .require_issuer("coro-iss")
+             .set_clock([]() -> int64_t { return 1750000000; });
+
+    int resolver_calls = 0;
+    auto coro_resolver = [&](std::string_view kid, kale::JwtAlgorithm) -> coke::Task<std::optional<kale::JwtKeyMaterial>> {
+        ++resolver_calls;
+        std::string kid_copy(kid);
+        co_await coke::sleep(0.001);
+        if (kid_copy == "hmac-k1") {
+            co_return kale::JwtKeyMaterial{key_a, false};
+        }
+        if (kid_copy == "ed-k1") {
+            co_return kale::JwtKeyMaterial{ed_keys.public_key_pem, true};
+        }
+        if (kid_copy == "wrong-family-pem") {
+            co_return kale::JwtKeyMaterial{ed_keys.public_key_pem, true};
+        }
+        if (kid_copy == "wrong-family-hmac") {
+            co_return kale::JwtKeyMaterial{key_b, false};
+        }
+        if (kid_copy == "empty-key") {
+            co_return kale::JwtKeyMaterial{"", false};
+        }
+        co_return std::nullopt;
+    };
+
+    // 1. Direct overload resolution with both sync and coroutine lambdas
+    auto sync_res = validator.verify(*tok_hmac, [&](std::string_view kid, kale::JwtAlgorithm) -> std::optional<kale::JwtKeyMaterial> {
+        if (kid == "hmac-k1") return kale::JwtKeyMaterial{key_a, false};
+        return std::nullopt;
+    });
+    REQUIRE(sync_res.has_value());
+    CHECK_EQ(sync_res->subject(), "coro-user");
+
+    // 2. Valid HMAC and Ed25519 tokens resolved across suspension
+    auto res_hmac = coke::sync_wait(validator.verify(*tok_hmac, coro_resolver));
+    REQUIRE(res_hmac.has_value());
+    CHECK_EQ(res_hmac->subject(), "coro-user");
+    CHECK_EQ(res_hmac->kid(), "hmac-k1");
+    CHECK_EQ(res_hmac->algorithm(), kale::JwtAlgorithm::HS256);
+
+    auto res_ed = coke::sync_wait(validator.verify(*tok_ed, coro_resolver));
+    REQUIRE(res_ed.has_value());
+    CHECK_EQ(res_ed->subject(), "coro-user");
+    CHECK_EQ(res_ed->kid(), "ed-k1");
+    CHECK_EQ(res_ed->algorithm(), kale::JwtAlgorithm::Ed25519);
+
+    // 3. Expired token detected after coroutine key resolution
+    auto res_expired = coke::sync_wait(validator.verify(*tok_expired, coro_resolver));
+    CHECK_FALSE(res_expired.has_value());
+    CHECK_EQ(res_expired.error, kale::JwtError::TokenExpired);
+
+    // 4. Disallowed algorithm rejected BEFORE invoking coroutine resolver
+    auto tok_hs384 = kale::JwtSigner::sign_hmac(
+        claims, "coro-hs384-secret-at-least-48-bytes-long-0123456789", kale::JwtAlgorithm::HS384, "hmac-k1");
+    REQUIRE(tok_hs384.has_value());
+    const int before_disallowed = resolver_calls;
+    auto res_disallowed = coke::sync_wait(validator.verify(*tok_hs384, coro_resolver));
+    CHECK_EQ(res_disallowed.error, kale::JwtError::AlgorithmNotAllowed);
+    CHECK_EQ(resolver_calls, before_disallowed);
+
+    // 5. Anti-confusion: mismatched is_pem flag vs token algorithm rejected
+    auto tok_hmac_wrong_fam = kale::JwtSigner::sign_hmac(claims, key_a, kale::JwtAlgorithm::HS256, "wrong-family-pem");
+    auto tok_ed_wrong_fam = kale::JwtSigner::sign_pem(claims, ed_keys.private_key_pem, kale::JwtAlgorithm::Ed25519, "wrong-family-hmac");
+    REQUIRE(tok_hmac_wrong_fam.has_value());
+    REQUIRE(tok_ed_wrong_fam.has_value());
+    CHECK_EQ(coke::sync_wait(validator.verify(*tok_hmac_wrong_fam, coro_resolver)).error, kale::JwtError::KeyInvalid);
+    CHECK_EQ(coke::sync_wait(validator.verify(*tok_ed_wrong_fam, coro_resolver)).error, kale::JwtError::KeyInvalid);
+
+    // 6. Missing / empty key and empty resolver rejected with KeyInvalid
+    CHECK_EQ(coke::sync_wait(validator.verify(*tok_unknown, coro_resolver)).error, kale::JwtError::KeyInvalid);
+    auto tok_empty_key = kale::JwtSigner::sign_hmac(claims, key_a, kale::JwtAlgorithm::HS256, "empty-key");
+    REQUIRE(tok_empty_key.has_value());
+    CHECK_EQ(coke::sync_wait(validator.verify(*tok_empty_key, coro_resolver)).error, kale::JwtError::KeyInvalid);
+
+    std::function<coke::Task<std::optional<kale::JwtKeyMaterial>>(std::string_view, kale::JwtAlgorithm)> empty_resolver;
+    CHECK_EQ(coke::sync_wait(validator.verify(*tok_hmac, std::move(empty_resolver))).error, kale::JwtError::KeyInvalid);
+
+    // 7. Temporary std::string lifetime safety across lazy start + suspension
+    auto make_temp_token = [&]() -> std::string {
+        return std::string(*tok_hmac);
+    };
+    auto delayed_task = validator.verify(make_temp_token(), coro_resolver);
+    // Temporary returned by make_temp_token() is already destroyed here.
+    auto res_temp = coke::sync_wait(std::move(delayed_task));
+    REQUIRE(res_temp.has_value());
+    CHECK_EQ(res_temp->subject(), "coro-user");
+    CHECK_EQ(res_temp->kid(), "hmac-k1");
+}
+
+TEST_CASE("bearer_auth with coroutine token_verifier attaches principal and enforces rejection") {
+    struct Principal {
+        std::string user_id;
+        std::string scope;
+    };
+
+    kale::BearerAuthConfig cfg;
+    cfg.token_verifier = [](kale::Context &ctx, std::string_view token) -> coke::Task<bool> {
+        std::string token_copy(token);
+        co_await coke::sleep(0.001);
+        if (token_copy == "coro-opaque-token-1") {
+            ctx.set_attachment<Principal>(Principal{"usr_99", "read:items"});
+            co_return true;
+        }
+        co_return false;
+    };
+
+    TestServerRunner srv;
+    srv->use(kale::bearer_auth(std::move(cfg)));
+    srv->GET("/whoami", [](kale::Context &ctx) {
+        const auto *p = ctx.get_attachment<Principal>();
+        REQUIRE_NE(p, nullptr);
+        CHECK_EQ(kale::get_jwt_claims(ctx), nullptr);
+        ctx.string(p->user_id + ":" + p->scope);
+    });
+    srv.start();
+
+    auto r_ok = srv.request("/whoami", "GET", {{"Authorization", "Bearer coro-opaque-token-1"}});
+    CHECK_EQ(r_ok.status, 200);
+    CHECK_EQ(r_ok.body, "usr_99:read:items");
+
+    auto r_bad = srv.request("/whoami", "GET", {{"Authorization", "Bearer wrong-opaque-token"}});
+    CHECK_EQ(r_bad.status, 401);
+    CHECK_EQ(r_bad.header("WWW-Authenticate"), "Bearer error=\"invalid_token\"");
+
+    auto r_missing = srv.request("/whoami", "GET");
+    CHECK_EQ(r_missing.status, 401);
+    CHECK_EQ(r_missing.header("WWW-Authenticate"), "Bearer");
+}
+
+TEST_CASE("bearer_auth with coroutine key_resolver attaches VerifiedJwtClaims") {
+    const std::string key_a = "coro-mw-key-a-secret-at-least-32-bytes-long!";
+    const std::string key_b = "coro-mw-key-b-secret-at-least-32-bytes-long!";
+
+    kale::JwtClaims claims;
+    claims.set_issuer("coro-mw-iss")
+          .set_subject("alice_coro")
+          .set_expires_at(1750003600);
+
+    auto tok_b = kale::JwtSigner::sign_hmac(claims, key_b, kale::JwtAlgorithm::HS256, "mw-k2");
+    auto tok_bad = kale::JwtSigner::sign_hmac(claims, key_a, kale::JwtAlgorithm::HS256, "mw-unknown");
+    REQUIRE(tok_b.has_value());
+    REQUIRE(tok_bad.has_value());
+
+    kale::BearerAuthConfig cfg;
+    cfg.validator.allow_algorithm(kale::JwtAlgorithm::HS256)
+                 .require_issuer("coro-mw-iss")
+                 .set_clock([]() -> int64_t { return 1750000000; });
+    cfg.key_resolver = [key_a, key_b](std::string_view kid, kale::JwtAlgorithm) -> coke::Task<std::optional<kale::JwtKeyMaterial>> {
+        std::string kid_copy(kid);
+        co_await coke::sleep(0.001);
+        if (kid_copy == "mw-k1") co_return kale::JwtKeyMaterial{key_a, false};
+        if (kid_copy == "mw-k2") co_return kale::JwtKeyMaterial{key_b, false};
+        co_return std::nullopt;
+    };
+
+    TestServerRunner srv;
+    srv->use(kale::bearer_auth(std::move(cfg)));
+    srv->GET("/profile", [](kale::Context &ctx) {
+        const auto *c = kale::get_jwt_claims(ctx);
+        REQUIRE_NE(c, nullptr);
+        ctx.string(std::string(c->subject()) + "@" + std::string(c->kid()));
+    });
+    srv.start();
+
+    auto r_ok = srv.request("/profile", "GET", {{"Authorization", "Bearer " + *tok_b}});
+    CHECK_EQ(r_ok.status, 200);
+    CHECK_EQ(r_ok.body, "alice_coro@mw-k2");
+
+    auto r_bad = srv.request("/profile", "GET", {{"Authorization", "Bearer " + *tok_bad}});
+    CHECK_EQ(r_bad.status, 401);
+    CHECK_EQ(r_bad.header("WWW-Authenticate"), "Bearer error=\"invalid_token\"");
+}
+
+TEST_CASE("BearerAuthConfig resource_metadata RFC 9728 WWW-Authenticate formatting and validation") {
+    const std::string meta_url = "https://api.example.com/.well-known/oauth-protected-resource";
+
+    // 1. Control character rejection in resource_metadata and realm
+    for (const std::string &bad : {
+             std::string("https://example.com/\r\nX-Injected: 1"),
+             std::string("https://example.com/\n"),
+             std::string("https://example.com/\r"),
+             std::string("https://example.com/\t"),
+             std::string("https://example.com/\x1f"),
+             std::string("https://example.com/\x7f"),
+             std::string("https://example.com/\0foo", 24)}) {
+        kale::BearerAuthConfig cfg;
+        cfg.token_verifier = [](const kale::Context &, std::string_view) { return false; };
+        cfg.resource_metadata = bad;
+        CHECK_THROWS_AS(kale::bearer_auth(std::move(cfg)), std::invalid_argument);
+    }
+    {
+        kale::BearerAuthConfig cfg;
+        cfg.token_verifier = [](const kale::Context &, std::string_view) { return false; };
+        cfg.realm = "bad\r\nrealm";
+        CHECK_THROWS_AS(kale::bearer_auth(std::move(cfg)), std::invalid_argument);
+    }
+
+    auto check_challenges = [](std::string realm,
+                               std::string resource_metadata,
+                               std::string expected_plain,
+                               std::string expected_error) {
+        kale::BearerAuthConfig cfg;
+        cfg.realm = std::move(realm);
+        cfg.resource_metadata = std::move(resource_metadata);
+        cfg.token_verifier = [](const kale::Context &, std::string_view) { return false; };
+
+        TestServerRunner srv;
+        srv->use(kale::bearer_auth(std::move(cfg)));
+        srv->GET("/r", [](kale::Context &ctx) { ctx.string("ok"); });
+        srv.start();
+
+        auto r_missing = srv.request("/r", "GET");
+        CHECK_EQ(r_missing.status, 401);
+        CHECK_EQ(r_missing.header("WWW-Authenticate"), expected_plain);
+
+        auto r_invalid = srv.request("/r", "GET", {{"Authorization", "Bearer bad-tok"}});
+        CHECK_EQ(r_invalid.status, 401);
+        CHECK_EQ(r_invalid.header("WWW-Authenticate"), expected_error);
+    };
+
+    // 2. Neither realm nor resource_metadata
+    check_challenges("", "", "Bearer", "Bearer error=\"invalid_token\"");
+
+    // 3. realm only
+    check_challenges("api", "", "Bearer realm=\"api\"", "Bearer realm=\"api\", error=\"invalid_token\"");
+
+    // 4. resource_metadata only
+    check_challenges(
+        "",
+        meta_url,
+        "Bearer resource_metadata=\"" + meta_url + "\"",
+        "Bearer resource_metadata=\"" + meta_url + "\", error=\"invalid_token\"");
+
+    // 5. Both realm and resource_metadata (including quote/backslash escaping)
+    check_challenges(
+        "api \"v1\"",
+        "https://example.com/meta?q=\"a\\b\"",
+        "Bearer realm=\"api \\\"v1\\\"\", resource_metadata=\"https://example.com/meta?q=\\\"a\\\\b\\\"\"",
+        "Bearer realm=\"api \\\"v1\\\"\", resource_metadata=\"https://example.com/meta?q=\\\"a\\\\b\\\"\", error=\"invalid_token\"");
 }
 } // TEST_SUITE("jwt")
