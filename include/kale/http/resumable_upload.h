@@ -22,12 +22,10 @@ struct UploadSessionInfo {
     std::vector<uint32_t> completed_parts;
     bool is_completed{false};
 };
+
 /**
- * @brief In-memory coordinator for chunked, resumable file uploads.
- *
- * Must outlive all active upload tasks. Coroutines return 0 on success, -ENOMEM on
- * allocation failure, -EIO on internal/verifier errors, or negative errno codes;
- * synchronous task frame construction may throw std::bad_alloc.
+ * @brief In-memory coordinator for resumable uploads.
+ * Must outlive pending tasks. Tasks return zero or negative errno; task creation may throw.
  */
 class ResumableUploadCoordinator {
 public:
@@ -39,10 +37,7 @@ public:
     ResumableUploadCoordinator(ResumableUploadCoordinator &&) = delete;
     ResumableUploadCoordinator &operator=(ResumableUploadCoordinator &&) = delete;
 
-    /**
-     * @brief Initializes a chunked upload session and preallocates target storage.
-     * Path reservations perform lexical comparisons without resolving symlinks.
-     */
+    // Path reservations are lexical and do not resolve symlinks.
     coke::Task<int> init_session(
         std::string upload_id,
         std::string target_path,
@@ -51,11 +46,8 @@ public:
     );
 
     /**
-     * @brief Writes a chunk part to its designated offset.
-     *
-     * Intermediate parts must match part_size exactly; the final part holds remainder bytes.
-     * data and verifier are borrowed until task completion. Verifies expected_checksum before
-     * writing (-EBADMSG on mismatch).
+     * @brief Writes a full part or the final remainder.
+     * Borrows data and verifier until completion. Checksum mismatch returns -EBADMSG before writing.
      */
     coke::Task<int> write_part(
         std::string upload_id,
@@ -67,25 +59,16 @@ public:
 
     std::optional<UploadSessionInfo> get_session(const std::string &upload_id) const;
 
-    /**
-     * @brief Finalizes an assembled upload session.
-     *
-     * Requires all parts completed and no writes in flight (-EBUSY otherwise).
-     * Borrowed final_checksum computes digest across assembled content without validation.
-     */
+    // Returns -EBUSY until all parts finish. Borrows final_checksum to compute, not validate, a digest.
     coke::Task<int> complete_session(
         std::string upload_id,
         ChecksumVerifier *final_checksum = nullptr
     );
 
-    /**
-     * @brief Aborts an upload session and removes partial target files (-EBUSY if writes are active).
-     */
+    // Removes partial files; returns -EBUSY while writes are active.
     coke::Task<int> abort_session(std::string upload_id);
 
-    /**
-     * @brief Closes idle upload sessions (-EBUSY if writes are active).
-     */
+    // Returns -EBUSY while writes are active.
     coke::Task<int> clear();
 private:
     struct Impl;

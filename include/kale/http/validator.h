@@ -517,11 +517,7 @@ inline constexpr auto range(Low min_v, High max_v) {
     return RangeRule<Low, High>{min_v, max_v};
 }
 
-/**
- * @brief Regular expression pattern rule.
- * Compiles std::regex upon construction.
- * @throws std::invalid_argument If regex syntax is invalid.
- */
+// Invalid pattern syntax throws std::invalid_argument at construction.
 class PatternRule {
 public:
     static constexpr std::string_view name = "pattern";

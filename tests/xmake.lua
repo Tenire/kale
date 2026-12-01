@@ -45,6 +45,8 @@ target("test_kale")
     add_tests("content_disposition",    {group = "http",  files = {"test_content_disposition.cpp", "test_main.cpp"}})
     add_tests("http_status_helpers",    {group = "http",  files = {"test_http_status_helpers.cpp", "test_main.cpp"}})
     add_tests("conditional",            {group = "http",  files = {"test_conditional.cpp", "test_main.cpp"}})
+    add_tests("representation",         {group = "http",  files = {"test_representation.cpp", "test_main.cpp"}})
+    add_tests("content_cache",          {group = "unit",  files = {"test_content_cache.cpp", "test_main.cpp"}})
     add_tests("crypto",                 {group = "unit",  files = {"test_crypto.cpp", "test_main.cpp"}})
     add_tests("request_body_probe",     {group = "probe", files = "request_body_probe.cpp"})
 

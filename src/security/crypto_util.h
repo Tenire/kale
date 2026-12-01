@@ -10,8 +10,6 @@ namespace kale {
 
 class CryptoUtil {
 public:
-    static bool constant_time_equals(std::string_view a, std::string_view b) noexcept;
-
     [[nodiscard]] static bool random_bytes(unsigned char *buf, size_t len);
     static std::string random_bytes_hex(size_t len);
 

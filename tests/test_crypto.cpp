@@ -1,6 +1,7 @@
 #include "doctest/doctest.h"
 
 #include "kale/security/crypto.h"
+#include "http/base64.h"
 
 #include <array>
 #include <cstdint>
@@ -277,6 +278,15 @@ TEST_CASE("orthogonal composition of crypto primitives") {
     const auto sha_back = kale::hex_decode(sha_hex);
     REQUIRE(sha_back.has_value());
     CHECK(kale::constant_time_equals(*sha_back, sha));
+}
+
+TEST_CASE("internal Base64 padding rules stay distinct from public codecs") {
+    CHECK_EQ(kale::Base64::decode("Zg=="), "f");
+    CHECK_FALSE(kale::Base64::decode("Zg"));
+    CHECK(kale::base64_decode("Zg").has_value());
+    CHECK_EQ(kale::Base64::decode_url("Zg=="), "f");
+    CHECK_FALSE(kale::base64url_decode("Zg=="));
+    CHECK_FALSE(kale::Base64::decode_url("Zh=="));
 }
 
 } // TEST_SUITE("crypto")

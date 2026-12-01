@@ -50,18 +50,10 @@ struct CompressConfig {
     }
 };
 
-/**
- * Compresses uncommitted response bodies in-place based on config policy.
- * @return true if response was compressed, false if skipped or ineligible.
- * @throws std::bad_alloc on allocation failure.
- */
+// Returns false if skipped. Body replacement may throw std::bad_alloc.
 bool compress_response(Context &ctx, const CompressConfig &config);
 
-/**
- * Install outermost to compress downstream responses before transmission.
- * Skips streamed or already-replied responses.
- * @throws std::bad_alloc if body replacement allocation fails.
- */
+// Install outermost. Skips streaming and already committed replies.
 Middleware compression(CompressConfig config = {});
 
 } // namespace kale

@@ -1,5 +1,6 @@
 #include "kale/client/http_client.h"
 #include "http/base64.h"
+#include "kale/core/http_util.h"
 
 #include <cctype>
 #include <cstdlib>
@@ -351,7 +352,7 @@ const std::vector<std::pair<std::string, std::string>> &HttpClientResponse::head
 bool HttpClientResponse::has_header(std::string_view key) const noexcept {
     if (!state_) return false;
     for (const auto &[k, v] : state_->response_headers) {
-        if (k.size() == key.size() && strncasecmp(k.data(), key.data(), key.size()) == 0) {
+        if (case_insensitive_equal(k, key)) {
             return true;
         }
     }
@@ -361,9 +362,9 @@ bool HttpClientResponse::has_header(std::string_view key) const noexcept {
 std::string HttpClientResponse::header(std::string_view key) const {
     if (!state_) return "";
     std::string result;
-    bool is_cookie = (key.size() == 6 && strncasecmp(key.data(), "Cookie", 6) == 0);
+    const bool is_cookie = case_insensitive_equal(key, "Cookie");
     for (const auto &[k, v] : state_->response_headers) {
-        if (k.size() == key.size() && strncasecmp(k.data(), key.data(), key.size()) == 0) {
+        if (case_insensitive_equal(k, key)) {
             if (result.empty()) {
                 result = v;
             } else {

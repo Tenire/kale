@@ -1,6 +1,6 @@
 #include "kale/http/form.h"
 
-#include <cctype>
+#include "core/http_text.h"
 
 #include "kale/core/context.h"
 #include "kale/core/http_util.h"
@@ -10,48 +10,9 @@ namespace kale {
 
 namespace {
 
-inline bool url_decode_matches(std::string_view encoded, std::string_view target) noexcept {
-    if (encoded.find('%') == std::string_view::npos && encoded.find('+') == std::string_view::npos) {
-        return encoded == target;
-    }
-
-    auto hex_to_val = [](char ch) noexcept -> int {
-        if (ch >= '0' && ch <= '9') return ch - '0';
-        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-        return -1;
-    };
-
-    size_t i = 0;
-    size_t j = 0;
-    while (i < encoded.size() && j < target.size()) {
-        char c = encoded[i];
-        if (c == '%' && i + 2 < encoded.size()) {
-            int h1 = hex_to_val(encoded[i + 1]);
-            int h2 = hex_to_val(encoded[i + 2]);
-            if (h1 >= 0 && h2 >= 0) {
-                c = static_cast<char>((h1 << 4) | h2);
-                i += 2;
-            }
-        } else if (c == '+') {
-            c = ' ';
-        }
-        if (c != target[j]) return false;
-        ++i;
-        ++j;
-    }
-    return i == encoded.size() && j == target.size();
-}
-
 bool is_multipart_form_data(std::string_view ct) noexcept {
     constexpr std::string_view prefix = "multipart/form-data";
-    if (ct.size() < prefix.size()) return false;
-    for (size_t i = 0; i < prefix.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(ct[i])) !=
-            std::tolower(static_cast<unsigned char>(prefix[i]))) {
-            return false;
-        }
-    }
+    if (!case_insensitive_equal(ct.substr(0, prefix.size()), prefix)) return false;
     if (ct.size() > prefix.size()) {
         char c = ct[prefix.size()];
         if (c != ';' && c != ' ' && c != '\t') return false;

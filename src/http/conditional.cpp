@@ -3,22 +3,13 @@
 #include <array>
 #include <cstring>
 
+#include "core/http_text.h"
 #include "kale/core/context.h"
 #include "kale/core/http_method.h"
 #include "kale/core/http_status.h"
 
 namespace kale {
 namespace {
-
-constexpr bool is_ows(char c) noexcept {
-    return c == ' ' || c == '\t';
-}
-
-std::string_view trim_ows(std::string_view text) noexcept {
-    while (!text.empty() && is_ows(text.front())) text.remove_prefix(1);
-    while (!text.empty() && is_ows(text.back())) text.remove_suffix(1);
-    return text;
-}
 
 struct ParsedETag {
     bool valid{false};
@@ -105,12 +96,17 @@ bool etag_weak_match(std::string_view a, std::string_view b) noexcept {
     return lhs.valid && rhs.valid && lhs.opaque == rhs.opaque;
 }
 
-bool evaluate_if_match(std::string_view header, std::string_view etag) noexcept {
+bool evaluate_if_match(
+    std::string_view header,
+    std::string_view etag,
+    RepresentationPresence presence
+) noexcept {
     header = trim_ows(header);
     if (header.empty()) return false;
     if (header == "*") {
-        return parse_entity_tag(etag).valid;
+        return presence == RepresentationPresence::Present;
     }
+    if (presence == RepresentationPresence::Missing) return false;
 
     std::string_view token;
     while (next_etag_token(header, token)) {
@@ -121,12 +117,17 @@ bool evaluate_if_match(std::string_view header, std::string_view etag) noexcept 
     return false;
 }
 
-bool evaluate_if_none_match(std::string_view header, std::string_view etag) noexcept {
+bool evaluate_if_none_match(
+    std::string_view header,
+    std::string_view etag,
+    RepresentationPresence presence
+) noexcept {
     header = trim_ows(header);
     if (header.empty()) return false;
     if (header == "*") {
-        return true;
+        return presence == RepresentationPresence::Present;
     }
+    if (presence == RepresentationPresence::Missing) return false;
 
     std::string_view token;
     while (next_etag_token(header, token)) {
@@ -188,10 +189,11 @@ std::string format_http_date(std::time_t timestamp) {
 ConditionalResult evaluate_preconditions(
     const Context &ctx,
     std::string_view etag,
+    RepresentationPresence presence,
     std::optional<std::time_t> last_modified
 ) noexcept {
     if (ctx.has_header("If-Match")) {
-        if (!evaluate_if_match(ctx.header_view("If-Match"), etag)) {
+        if (!evaluate_if_match(ctx.header_view("If-Match"), etag, presence)) {
             return ConditionalResult::PreconditionFailed;
         }
     } else if (ctx.has_header("If-Unmodified-Since") && last_modified.has_value()) {
@@ -203,7 +205,7 @@ ConditionalResult evaluate_preconditions(
     const bool is_get_or_head = (ctx.method() == HttpMethod::GET || ctx.method() == HttpMethod::HEAD);
 
     if (ctx.has_header("If-None-Match")) {
-        if (evaluate_if_none_match(ctx.header_view("If-None-Match"), etag)) {
+        if (evaluate_if_none_match(ctx.header_view("If-None-Match"), etag, presence)) {
             return is_get_or_head ? ConditionalResult::NotModified
                                   : ConditionalResult::PreconditionFailed;
         }
@@ -227,6 +229,7 @@ void reply_not_modified(
     ctx.erase_resp_header("Content-Encoding");
     ctx.erase_resp_header("Transfer-Encoding");
     ctx.erase_resp_header("Content-Range");
+    ctx.erase_resp_header("Content-Length");
     ctx.set_status(HttpStatus::NotModified);
     if (!etag.empty()) {
         ctx.set_header("ETag", etag);
@@ -240,7 +243,6 @@ void reply_not_modified(
     if (!vary.empty()) {
         ctx.set_header("Vary", vary);
     }
-    ctx.set_header("Content-Length", "0");
 }
 
 } // namespace kale

@@ -47,16 +47,8 @@ struct CsrfConfig {
     bool allow_form_field{true};
 };
 
-/**
- * Signed Double-Submit Cookie CSRF protection.
- * Configured safe methods issue or refresh the cookie if missing. All other
- * methods require a matching token via header or form, failing with 403.
- */
 Middleware csrf(CsrfConfig config);
 
-/**
- * Generates an HMAC-signed CSRF token.
- */
 std::string generate_csrf_token(std::string_view secret);
 
 /**

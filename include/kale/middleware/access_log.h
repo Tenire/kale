@@ -22,11 +22,8 @@ struct AccessLogRecord {
 
 using AccessLogSink = std::function<void(AccessLogRecord)>;
 
-// Throws std::invalid_argument if sink is empty.
-// Sinks are invoked synchronously on worker threads and must be thread-safe.
-// Exceptions from the sink or record construction are swallowed.
-// Install outside error handlers and response transformers to observe them.
-// Duration measures downstream middleware execution, not wire delivery.
+// The sink runs synchronously on worker threads and must be thread-safe.
+// Sink failures are isolated. Duration excludes wire delivery.
 Middleware access_log(AccessLogSink sink);
 
 } // namespace kale

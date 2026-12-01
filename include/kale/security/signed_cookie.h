@@ -40,11 +40,7 @@ Context &set_signed_cookie(Context &ctx, std::string name, std::string value, st
  */
 std::optional<std::string> signed_cookie(const Context &ctx, std::string_view name, std::string_view secret);
 
-/**
- * Signs cookie value with a Unix timestamp (seconds) using HMAC-SHA256,
- * returning "<value>.<issued_at_unix_sec>.<hmac_base64url>".
- * When issued_at_epoch_sec < 0, uses current system_clock Unix epoch seconds.
- */
+// Wire form: value.timestamp.hmac. Negative timestamps use the current Unix time.
 std::string sign_cookie_value_with_ttl(
     std::string_view val,
     std::string_view secret,

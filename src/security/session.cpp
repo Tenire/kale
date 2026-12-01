@@ -1,10 +1,10 @@
 #include "kale/security/session.h"
 #include "kale/core/cookie.h"
+#include "kale/core/http_util.h"
 #include "security/crypto_util.h"
 
 #include <limits>
 
-#include <cctype>
 #include <chrono>
 #include <utility>
 
@@ -15,23 +15,12 @@ namespace kale {
 
 namespace {
 
-bool header_name_matches(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) !=
-            std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 void erase_response_cookie(protocol::HttpResponse &resp, std::string_view cookie_name) {
     protocol::HttpHeaderCursor cursor(&resp);
     protocol::HttpMessageHeader h;
     while (cursor.next(&h)) {
         std::string_view name(static_cast<const char*>(h.name), h.name_len);
-        if (header_name_matches(name, "Set-Cookie")) {
+        if (case_insensitive_equal(name, "Set-Cookie")) {
             std::string_view val(static_cast<const char*>(h.value), h.value_len);
             if (val.starts_with(cookie_name) && val.size() > cookie_name.size() && val[cookie_name.size()] == '=') {
                 cursor.erase();
@@ -209,9 +198,7 @@ coke::Task<void> MemorySessionStore::destroy(std::string id) {
     co_return;
 }
 
-// ----------------------------------------------------------------------------
-// Session Implementation
-// ----------------------------------------------------------------------------
+// --- Request session ---
 
 Session::Session(Context &ctx, SessionStore &store, SessionOptions options, std::string raw_cookie_id)
     : ctx_(ctx),
@@ -431,9 +418,7 @@ coke::Task<void> Session::destroy() {
     clear_response_cookie();
 }
 
-// ----------------------------------------------------------------------------
-// get_session & session Middleware
-// ----------------------------------------------------------------------------
+// --- Session middleware ---
 
 namespace {
 struct SessionAttachment {

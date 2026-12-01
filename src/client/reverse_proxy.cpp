@@ -1,6 +1,7 @@
 #include "kale/client/reverse_proxy.h"
 #include "kale/core/error_response.h"
 #include "kale/core/http_error.h"
+#include "kale/core/http_util.h"
 
 #include <cctype>
 #include <cstring>
@@ -36,7 +37,7 @@ bool is_standard_hop_by_hop(std::string_view name) noexcept {
         "upgrade"
     };
     for (const auto &h : standard_hops) {
-        if (h.size() == name.size() && strncasecmp(h.data(), name.data(), h.size()) == 0) {
+        if (kale::case_insensitive_equal(h, name)) {
             return true;
         }
     }
@@ -69,7 +70,7 @@ bool is_hop_by_hop_header(std::string_view name, const std::vector<std::string> 
         return true;
     }
     for (const auto &tok : custom_tokens) {
-        if (tok.size() == name.size() && strncasecmp(tok.data(), name.data(), tok.size()) == 0) {
+        if (kale::case_insensitive_equal(tok, name)) {
             return true;
         }
     }

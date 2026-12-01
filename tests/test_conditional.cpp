@@ -7,6 +7,12 @@
 #include <string>
 #include <string_view>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
 #include "coke/http/http_client.h"
 #include "coke/task.h"
 #include "coke/wait.h"
@@ -83,6 +89,40 @@ coke::Task<HttpResponse> http_request(
     co_return res;
 }
 
+// Sends a raw HTTP/1.1 request over TCP so the exact wire framing is observable.
+std::string raw_http_exchange(unsigned short port, std::string_view request) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE_GE(fd, 0);
+
+    struct timeval tv{.tv_sec = 3, .tv_usec = 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr);
+    const int rc = ::connect(fd, reinterpret_cast<struct sockaddr *>(&sin), sizeof(sin));
+    REQUIRE_EQ(rc, 0);
+
+    size_t sent = 0;
+    while (sent < request.size()) {
+        const ssize_t n = ::send(fd, request.data() + sent, request.size() - sent, 0);
+        REQUIRE_GT(n, 0);
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string response;
+    char buf[2048];
+    while (true) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        response.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    return response;
+}
+
 class TestConditionalServer {
 public:
     ~TestConditionalServer() {
@@ -99,6 +139,8 @@ public:
     HttpResponse request(std::string method, std::string path, std::map<std::string, std::string> hdrs = {}) {
         return coke::sync_wait(http_request(base_url_ + path, std::move(method), std::move(hdrs)));
     }
+
+    unsigned short port() { return server_.listen_port(); }
 
     kale::HttpServer &server() { return server_; }
 
@@ -166,40 +208,57 @@ TEST_CASE("ETag strong and weak comparison per RFC 9110 §8.8.3") {
 }
 
 TEST_CASE("If-Match and If-None-Match evaluation") {
+    using kale::RepresentationPresence;
+
     SUBCASE("If-Match strong list matching and commas inside quotes") {
-        CHECK(kale::evaluate_if_match("\"a\", \"b\", \"c\"", "\"b\""));
-        CHECK(kale::evaluate_if_match("\"a,b\", \"c\"", "\"a,b\""));
-        CHECK_FALSE(kale::evaluate_if_match("\"a,b\", \"c\"", "\"a\""));
-        CHECK_FALSE(kale::evaluate_if_match("W/\"a\", \"b\"", "\"a\""));
-        CHECK_FALSE(kale::evaluate_if_match("\"a\"", "W/\"a\""));
-        CHECK(kale::evaluate_if_match(" , , w/\"a\" , \"a\" , ", "\"a\""));
+        CHECK(kale::evaluate_if_match("\"a\", \"b\", \"c\"", "\"b\"", RepresentationPresence::Present));
+        CHECK(kale::evaluate_if_match("\"a,b\", \"c\"", "\"a,b\"", RepresentationPresence::Present));
+        CHECK_FALSE(kale::evaluate_if_match("\"a,b\", \"c\"", "\"a\"", RepresentationPresence::Present));
+        CHECK_FALSE(kale::evaluate_if_match("W/\"a\", \"b\"", "\"a\"", RepresentationPresence::Present));
+        CHECK_FALSE(kale::evaluate_if_match("\"a\"", "W/\"a\"", RepresentationPresence::Present));
+        CHECK(kale::evaluate_if_match(" , , w/\"a\" , \"a\" , ", "\"a\"", RepresentationPresence::Present));
     }
 
-    SUBCASE("If-Match wildcard * requires a valid non-empty current ETag") {
-        CHECK(kale::evaluate_if_match("*", "\"abc\""));
-        CHECK(kale::evaluate_if_match(" \t * \t ", "W/\"abc\""));
-        CHECK_FALSE(kale::evaluate_if_match("*", ""));
-        CHECK_FALSE(kale::evaluate_if_match("*", "unquoted"));
-        CHECK_FALSE(kale::evaluate_if_match("*foo", "\"abc\""));
-        CHECK_FALSE(kale::evaluate_if_match("*, \"other\"", "\"abc\""));
+    SUBCASE("If-Match wildcard * matches representation existence independent of ETag") {
+        CHECK(kale::evaluate_if_match("*", "\"abc\"", RepresentationPresence::Present));
+        CHECK(kale::evaluate_if_match(" \t * \t ", "W/\"abc\"", RepresentationPresence::Present));
+        CHECK(kale::evaluate_if_match("*", "", RepresentationPresence::Present));
+        CHECK(kale::evaluate_if_match("*", "unquoted", RepresentationPresence::Present));
+        CHECK_FALSE(kale::evaluate_if_match("*", "", RepresentationPresence::Missing));
+        CHECK_FALSE(kale::evaluate_if_match("*", "\"abc\"", RepresentationPresence::Missing));
+        CHECK_FALSE(kale::evaluate_if_match("*foo", "\"abc\"", RepresentationPresence::Present));
+        CHECK_FALSE(kale::evaluate_if_match("*, \"other\"", "\"abc\"", RepresentationPresence::Present));
+    }
+
+    SUBCASE("If-Match entity-tags never match a missing representation") {
+        CHECK_FALSE(kale::evaluate_if_match("\"abc\"", "\"abc\"", RepresentationPresence::Missing));
+        CHECK_FALSE(kale::evaluate_if_match("\"a\", \"b\"", "\"b\"", RepresentationPresence::Missing));
     }
 
     SUBCASE("If-None-Match weak list matching and commas inside quotes") {
-        CHECK(kale::evaluate_if_none_match("\"a\", W/\"b\"", "\"b\""));
-        CHECK(kale::evaluate_if_none_match("W/\"a,b\", \"c,d\"", "\"a,b\""));
-        CHECK(kale::evaluate_if_none_match("\"c,d\"", "W/\"c,d\""));
-        CHECK_FALSE(kale::evaluate_if_none_match("w/\"a\"", "\"a\""));
-        CHECK(kale::evaluate_if_none_match("w/\"a\", W/\"a\"", "\"a\""));
-        CHECK_FALSE(kale::evaluate_if_none_match("", "\"a\""));
-        CHECK_FALSE(kale::evaluate_if_none_match("   ", "\"a\""));
+        CHECK(kale::evaluate_if_none_match("\"a\", W/\"b\"", "\"b\"", RepresentationPresence::Present));
+        CHECK(kale::evaluate_if_none_match("W/\"a,b\", \"c,d\"", "\"a,b\"", RepresentationPresence::Present));
+        CHECK(kale::evaluate_if_none_match("\"c,d\"", "W/\"c,d\"", RepresentationPresence::Present));
+        CHECK_FALSE(kale::evaluate_if_none_match("w/\"a\"", "\"a\"", RepresentationPresence::Present));
+        CHECK_FALSE(kale::evaluate_if_none_match("w/\"a\", w/\"a\"", "\"a\"", RepresentationPresence::Present));
+        CHECK(kale::evaluate_if_none_match("w/\"a\", W/\"a\"", "\"a\"", RepresentationPresence::Present));
+        CHECK_FALSE(kale::evaluate_if_none_match("", "\"a\"", RepresentationPresence::Present));
+        CHECK_FALSE(kale::evaluate_if_none_match("   ", "\"a\"", RepresentationPresence::Present));
     }
 
-    SUBCASE("If-None-Match wildcard * matches only standalone *") {
-        CHECK(kale::evaluate_if_none_match("*", "\"abc\""));
-        CHECK(kale::evaluate_if_none_match(" \t*\t ", "W/\"abc\""));
-        CHECK(kale::evaluate_if_none_match("*", ""));
-        CHECK_FALSE(kale::evaluate_if_none_match("*foo", "\"abc\""));
-        CHECK_FALSE(kale::evaluate_if_none_match("*, \"other\"", "\"abc\""));
+    SUBCASE("If-None-Match wildcard * matches only an existing representation") {
+        CHECK(kale::evaluate_if_none_match("*", "\"abc\"", RepresentationPresence::Present));
+        CHECK(kale::evaluate_if_none_match(" \t*\t ", "W/\"abc\"", RepresentationPresence::Present));
+        CHECK(kale::evaluate_if_none_match("*", "", RepresentationPresence::Present));
+        CHECK_FALSE(kale::evaluate_if_none_match("*", "\"abc\"", RepresentationPresence::Missing));
+        CHECK_FALSE(kale::evaluate_if_none_match("*", "", RepresentationPresence::Missing));
+        CHECK_FALSE(kale::evaluate_if_none_match("*foo", "\"abc\"", RepresentationPresence::Present));
+        CHECK_FALSE(kale::evaluate_if_none_match("*, \"other\"", "\"abc\"", RepresentationPresence::Present));
+    }
+
+    SUBCASE("If-None-Match entity-tags never match a missing representation") {
+        CHECK_FALSE(kale::evaluate_if_none_match("\"abc\"", "\"abc\"", RepresentationPresence::Missing));
+        CHECK_FALSE(kale::evaluate_if_none_match("W/\"abc\"", "\"abc\"", RepresentationPresence::Missing));
     }
 }
 
@@ -265,7 +324,8 @@ TEST_CASE("RFC 9110 §13.2.2 evaluate_preconditions precedence and reply_not_mod
     auto make_handler = [etag, mtime](bool with_mtime) {
         return [etag, mtime, with_mtime](kale::Context &ctx) -> coke::Task<void> {
             std::optional<std::time_t> lm = with_mtime ? std::optional<std::time_t>(mtime) : std::nullopt;
-            const auto res = kale::evaluate_preconditions(ctx, etag, lm);
+            const auto res = kale::evaluate_preconditions(
+                ctx, etag, kale::RepresentationPresence::Present, lm);
             if (res == kale::ConditionalResult::PreconditionFailed) {
                 ctx.set_status(412).string("Precondition Failed");
                 co_return;
@@ -291,6 +351,24 @@ TEST_CASE("RFC 9110 §13.2.2 evaluate_preconditions precedence and reply_not_mod
     srv.server().PUT("/item", make_handler(true));
     srv.server().GET("/item-no-lm", make_handler(false));
     srv.server().PUT("/item-no-lm", make_handler(false));
+    auto missing_handler = [](kale::Context &ctx) -> coke::Task<void> {
+        const auto res = kale::evaluate_preconditions(
+            ctx, "", kale::RepresentationPresence::Missing);
+        if (res == kale::ConditionalResult::PreconditionFailed) {
+            ctx.set_status(412).string("Precondition Failed");
+            co_return;
+        }
+        ctx.set_status(kale::HttpStatus::OK).string("created-representation");
+        co_return;
+    };
+    srv.server().GET("/missing", missing_handler);
+    srv.server().PUT("/missing", missing_handler);
+    srv.server().GET("/item-304-explicit", [etag](kale::Context &ctx) {
+        // A caller may supply a 304 Content-Length that describes the would-be 200 body.
+        ctx.set_status(kale::HttpStatus::NotModified);
+        ctx.set_header("ETag", etag);
+        ctx.set_header("Content-Length", "10");
+    });
     srv.start();
 
     SUBCASE("Step 1: If-Match mismatch yields 412 regardless of If-None-Match or method") {
@@ -329,7 +407,7 @@ TEST_CASE("RFC 9110 §13.2.2 evaluate_preconditions precedence and reply_not_mod
         CHECK_EQ(r_get.header("Last-Modified"), same_date);
         CHECK_EQ(r_get.header("Cache-Control"), "public, max-age=60");
         CHECK_EQ(r_get.header("Vary"), "Accept-Encoding");
-        CHECK_EQ(r_get.header("Content-Length"), "0");
+        CHECK_FALSE(r_get.has_header("Content-Length"));
         CHECK_FALSE(r_get.has_header("Content-Encoding"));
         CHECK_FALSE(r_get.has_header("Transfer-Encoding"));
         CHECK_FALSE(r_get.has_header("Content-Range"));
@@ -340,6 +418,38 @@ TEST_CASE("RFC 9110 §13.2.2 evaluate_preconditions precedence and reply_not_mod
 
         auto r_put = srv.request("PUT", "/item", {{"If-None-Match", etag}});
         CHECK_EQ(r_put.status, 412);
+    }
+
+    SUBCASE("Wildcard preconditions on a missing representation depend on existence, not ETag") {
+        auto r_if_match = srv.request("GET", "/missing", {{"If-Match", "*"}});
+        CHECK_EQ(r_if_match.status, 412);
+
+        auto r_if_none_match = srv.request("GET", "/missing", {{"If-None-Match", "*"}});
+        CHECK_EQ(r_if_none_match.status, 200);
+        CHECK_EQ(r_if_none_match.body, "created-representation");
+
+        auto r_put = srv.request("PUT", "/missing", {{"If-None-Match", "*"}});
+        CHECK_EQ(r_put.status, 200);
+    }
+
+    SUBCASE("Wire framing: 304 carries no Content-Length while explicit lengths survive") {
+        const std::string response = raw_http_exchange(
+            srv.port(),
+            "GET /item HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "If-None-Match: " + etag + "\r\n"
+            "Connection: close\r\n\r\n");
+        CHECK(response.starts_with("HTTP/1.1 304 Not Modified\r\n"));
+        CHECK_EQ(response.find("Content-Length"), std::string::npos);
+        CHECK_NE(response.find("ETag: " + etag), std::string::npos);
+
+        const std::string explicit_length = raw_http_exchange(
+            srv.port(),
+            "GET /item-304-explicit HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Connection: close\r\n\r\n");
+        CHECK(explicit_length.starts_with("HTTP/1.1 304 Not Modified\r\n"));
+        CHECK_NE(explicit_length.find("Content-Length: 10"), std::string::npos);
     }
 
     SUBCASE("Step 3 suppresses Step 4: non-matching If-None-Match ignores If-Modified-Since") {

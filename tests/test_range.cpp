@@ -140,9 +140,10 @@ TEST_CASE("Byte-range resolution against representation size") {
 TEST_CASE("If-Range precondition evaluation") {
     const std::string strong_etag = "\"abc123\"";
 
-    SUBCASE("Absent If-Range always allows a partial response") {
-        CHECK(kale::evaluate_if_range("", strong_etag));
-        CHECK(kale::evaluate_if_range("   ", strong_etag));
+    SUBCASE("Empty or OWS-only If-Range is invalid and disables the range") {
+        CHECK_FALSE(kale::evaluate_if_range("", strong_etag));
+        CHECK_FALSE(kale::evaluate_if_range("   ", strong_etag));
+        CHECK_FALSE(kale::evaluate_if_range(" \t ", strong_etag, std::time_t{0}));
     }
 
     SUBCASE("Strong entity-tag equality") {
@@ -162,7 +163,7 @@ TEST_CASE("If-Range precondition evaluation") {
         CHECK_FALSE(kale::evaluate_if_range("abc\"", strong_etag));
     }
 
-    SUBCASE("HTTP-date comparison uses Last-Modified") {
+    SUBCASE("HTTP-date If-Range requires an exact strong Last-Modified match") {
         std::tm tm{};
         tm.tm_year = 94; // 1994
         tm.tm_mon = 10;  // November
@@ -173,9 +174,15 @@ TEST_CASE("If-Range precondition evaluation") {
         const std::time_t modified = timegm(&tm);
 
         CHECK(kale::evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", strong_etag, modified));
-        CHECK(kale::evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", strong_etag, modified - 1));
+        CHECK_FALSE(kale::evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", strong_etag, modified - 1));
         CHECK_FALSE(kale::evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", strong_etag, modified + 1));
         CHECK_FALSE(kale::evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", strong_etag));
+    }
+
+    SUBCASE("A date later than the representation still fails without an exact match") {
+        const std::time_t modified = std::time_t{784111777};
+        CHECK_FALSE(kale::evaluate_if_range("Sun, 06 Nov 1994 08:49:38 GMT", strong_etag, modified));
+        CHECK(kale::evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", strong_etag, modified));
     }
 
     SUBCASE("Obsolete HTTP-date formats are accepted") {

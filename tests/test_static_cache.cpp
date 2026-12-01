@@ -325,10 +325,10 @@ TEST_CASE("StaticFiles: RFC 7233 Byte Range requests and If-Range validation") {
         CHECK_EQ(res.body, alphabet);
     }
 
-    SUBCASE("If-Range with matching HTTP-date satisfies range") {
+    SUBCASE("If-Range with an HTTP-date ignores Range because static mtime is not a strong validator") {
         auto res = srv.get("/static/alphabet.txt", {{"Range", "bytes=0-4"}, {"If-Range", last_mod}});
-        CHECK_EQ(res.status, 206);
-        CHECK_EQ(res.body, "01234");
+        CHECK_EQ(res.status, 200);
+        CHECK_EQ(res.body, alphabet);
     }
 }
 
@@ -351,6 +351,7 @@ TEST_CASE("StaticFiles: RFC 7232 Conditional validators and precedence rules") {
         CHECK_EQ(res.body, "");
         CHECK_EQ(res.header("ETag"), etag);
         CHECK_EQ(res.header("Last-Modified"), last_mod);
+        CHECK(res.header("Content-Length").empty());
     }
 
     SUBCASE("If-None-Match weak tag matching returns 304") {

@@ -14,21 +14,13 @@
 #include "coke/condition.h"
 #include "coke/fileio.h"
 #include "kale/core/compress.h"
+#include "kale/http/conditional.h"
 
 namespace kale {
 
 namespace {
 
-std::string format_http_date(time_t sec) {
-    struct tm tm_buf{};
-    gmtime_r(&sec, &tm_buf);
-    char buf[64];
-    size_t len = strftime(buf, sizeof(buf), "%a, %d %b %Y %H:%M:%S GMT", &tm_buf);
-    return std::string(buf, len);
-}
-
 std::string compute_strong_etag(std::string_view content) {
-    // 64-bit FNV-1a hash
     uint64_t hash = 14695981039346656037ULL;
     for (unsigned char byte : content) {
         hash ^= byte;
@@ -194,12 +186,11 @@ public:
 
             const size_t entry_bytes = entry_total_bytes(*entry);
 
-            // Enforce LRU eviction bounds
             while (!lru_list_.empty() && (
                 (config_.capacity > 0 && map_.size() >= config_.capacity) ||
                 (config_.max_cache_bytes > 0 && resident_bytes_ + entry_bytes > config_.max_cache_bytes)
             )) {
-                auto oldest = lru_list_.back();
+                const auto &oldest = lru_list_.back();
                 resident_bytes_ -= entry_total_bytes(*oldest);
                 map_.erase(oldest->path_key);
                 lru_list_.pop_back();
@@ -215,14 +206,13 @@ public:
                 }
                 resident_bytes_ += entry_bytes;
             }
-            auto result_entry = entry;
             state->done = true;
             state->entry = entry;
             in_flight_.erase(path_key);
             lock.unlock();
             state->cond.notify_all();
 
-            co_return result_entry;
+            co_return entry;
         } catch (...) {
             if (!lock.owns_lock()) {
                 lock.lock();

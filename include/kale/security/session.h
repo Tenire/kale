@@ -21,10 +21,6 @@
 
 namespace kale {
 
-// ----------------------------------------------------------------------------
-// Public Types
-// ----------------------------------------------------------------------------
-
 using SessionValues = std::map<std::string, std::string, std::less<>>;
 
 struct SessionEntry {
@@ -97,9 +93,7 @@ struct SessionRecord {
     std::chrono::system_clock::time_point expires_at{};
 };
 
-// ----------------------------------------------------------------------------
-// Exception Hierarchy
-// ----------------------------------------------------------------------------
+// --- Session errors ---
 
 class SessionError : public std::runtime_error {
 public:
@@ -131,9 +125,7 @@ public:
     explicit SessionWriteAfterResponse(const char *what_arg) : SessionError(what_arg) {}
 };
 
-// ----------------------------------------------------------------------------
-// SessionStore & MemorySessionStore
-// ----------------------------------------------------------------------------
+// --- Session stores ---
 
 class SessionStore {
 public:
@@ -177,9 +169,7 @@ private:
     std::unordered_map<std::string, SessionRecord> records_;
 };
 
-// ----------------------------------------------------------------------------
-// Session
-// ----------------------------------------------------------------------------
+// --- Request session ---
 
 class Session {
 public:

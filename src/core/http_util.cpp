@@ -1,4 +1,5 @@
 #include "kale/core/http_util.h"
+#include "core/http_text.h"
 
 #include <algorithm>
 #include <utility>
@@ -8,15 +9,25 @@ namespace kale {
 bool CaseInsensitiveLess::operator()(std::string_view lhs, std::string_view rhs) const noexcept {
     const size_t len = std::min(lhs.size(), rhs.size());
     for (size_t i = 0; i < len; ++i) {
-        const unsigned char c1 = static_cast<unsigned char>(lhs[i]);
-        const unsigned char c2 = static_cast<unsigned char>(rhs[i]);
-        const unsigned char lower1 = (c1 >= 'A' && c1 <= 'Z') ? static_cast<unsigned char>(c1 + ('a' - 'A')) : c1;
-        const unsigned char lower2 = (c2 >= 'A' && c2 <= 'Z') ? static_cast<unsigned char>(c2 + ('a' - 'A')) : c2;
+        const auto lower1 = ascii_lower(lhs[i]);
+        const auto lower2 = ascii_lower(rhs[i]);
         if (lower1 != lower2) {
             return lower1 < lower2;
         }
     }
     return lhs.size() < rhs.size();
+}
+
+bool case_insensitive_equal(std::string_view lhs, std::string_view rhs) noexcept {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        if (ascii_lower(lhs[i]) != ascii_lower(rhs[i])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool is_valid_header_name(std::string_view name) noexcept {
@@ -99,28 +110,7 @@ std::string url_decode(std::string_view str) {
     std::string decoded;
     decoded.reserve(str.size());
 
-    auto hex_to_val = [](char ch) noexcept -> int {
-        if (ch >= '0' && ch <= '9') return ch - '0';
-        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-        return -1;
-    };
-
-    for (size_t i = 0; i < str.size(); ++i) {
-        if (str[i] == '%' && i + 2 < str.size()) {
-            int h1 = hex_to_val(str[i + 1]);
-            int h2 = hex_to_val(str[i + 2]);
-            if (h1 >= 0 && h2 >= 0) {
-                decoded.push_back(static_cast<char>((h1 << 4) | h2));
-                i += 2;
-                continue;
-            }
-        } else if (str[i] == '+') {
-            decoded.push_back(' ');
-            continue;
-        }
-        decoded.push_back(str[i]);
-    }
+    while (!str.empty()) decoded.push_back(next_url_byte<true>(str));
     return decoded;
 }
 
@@ -128,25 +118,7 @@ std::string path_percent_decode(std::string_view str) {
     std::string decoded;
     decoded.reserve(str.size());
 
-    auto hex_to_val = [](char ch) noexcept -> int {
-        if (ch >= '0' && ch <= '9') return ch - '0';
-        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-        return -1;
-    };
-
-    for (size_t i = 0; i < str.size(); ++i) {
-        if (str[i] == '%' && i + 2 < str.size()) {
-            int h1 = hex_to_val(str[i + 1]);
-            int h2 = hex_to_val(str[i + 2]);
-            if (h1 >= 0 && h2 >= 0) {
-                decoded.push_back(static_cast<char>((h1 << 4) | h2));
-                i += 2;
-                continue;
-            }
-        }
-        decoded.push_back(str[i]);
-    }
+    while (!str.empty()) decoded.push_back(next_url_byte<false>(str));
 
     return decoded;
 }

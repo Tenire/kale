@@ -152,9 +152,7 @@ public:
                 }
             }
         }
-        // The current write is NOT released here: native cancellation must retire
-        // its polling node before callback_thunk can resume its payload owner.
-        // Only never-submitted queued operations can complete immediately.
+        // Only native cancellation may release an in-flight write's payload owner.
         if (stream_to_abort) {
             stream_to_abort->abort();
         }

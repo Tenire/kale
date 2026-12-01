@@ -9,8 +9,7 @@
 namespace kale {
 
 
-// Owns a descriptor across suspensions. Even exceptional cleanup is dispatched
-// to the file executor rather than closing a file on a network worker.
+// Owns the descriptor; destructor dispatches close to the file executor.
 class FileDescriptor {
 public:
     explicit FileDescriptor(int fd) noexcept : fd_(fd) {}
@@ -30,11 +29,7 @@ class FileUtil {
 public:
     FileUtil() = delete;
 
-    /**
-     * Writes data to filepath, creating parent directories if needed.
-     * The caller must keep filepath and data alive until the task completes.
-     * @return 0 on success, or negative errno on failure.
-     */
+    // Borrows filepath and data until completion. Returns zero or negative errno.
     static coke::Task<int> write_file(
         const std::string &filepath,
         std::string_view data,

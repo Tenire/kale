@@ -16,11 +16,25 @@ bool etag_strong_match(std::string_view a, std::string_view b) noexcept;
 /// RFC 9110 §8.8.3.2 weak entity-tag comparison (allocation-free).
 bool etag_weak_match(std::string_view a, std::string_view b) noexcept;
 
-/// RFC 9110 §13.1.1 If-Match evaluator using strong comparison.
-bool evaluate_if_match(std::string_view header, std::string_view etag) noexcept;
+/// Whether the selected representation currently exists, independently of any ETag.
+enum class RepresentationPresence {
+    Missing,
+    Present
+};
+
+/// RFC 9110 §13.1.1 If-Match evaluator using strong comparison; `*` matches on presence.
+bool evaluate_if_match(
+    std::string_view header,
+    std::string_view etag,
+    RepresentationPresence presence
+) noexcept;
 
 /// RFC 9110 §13.1.2 If-None-Match evaluator using weak comparison; returns true on match.
-bool evaluate_if_none_match(std::string_view header, std::string_view etag) noexcept;
+bool evaluate_if_none_match(
+    std::string_view header,
+    std::string_view etag,
+    RepresentationPresence presence
+) noexcept;
 
 /// RFC 9110 §13.1.3 If-Modified-Since; returns true if modified or date is unparseable.
 bool evaluate_if_modified_since(std::string_view header, std::time_t last_modified) noexcept;
@@ -45,10 +59,12 @@ enum class ConditionalResult {
 ConditionalResult evaluate_preconditions(
     const Context &ctx,
     std::string_view etag,
+    RepresentationPresence presence,
     std::optional<std::time_t> last_modified = std::nullopt
 ) noexcept;
 
 /// Writes a 304 Not Modified response, clearing any stale body and representation framing headers.
+/// No Content-Length is emitted for the bodyless response.
 void reply_not_modified(
     Context &ctx,
     std::string_view etag,

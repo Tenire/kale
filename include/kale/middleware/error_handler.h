@@ -24,12 +24,6 @@ public:
     }
 };
 
-/**
- * @brief Centralized error handler middleware.
- * Catches unhandled downstream exceptions (HttpError, std::exception, and non-std exceptions),
- * formats the response using the configured formatter and policy, and avoids leaking sensitive details
- * in production mode.
- */
 Middleware error_handler(ErrorFormatter formatter = ErrorFormatters::standard_json(),
                          ErrorPolicy policy = {});
 

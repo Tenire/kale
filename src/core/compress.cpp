@@ -1,4 +1,6 @@
 #include "kale/core/compress.h"
+#include "core/http_text.h"
+#include "kale/core/http_util.h"
 
 #include <charconv>
 #include <array>
@@ -108,17 +110,6 @@ bool Compress::unzstd(std::string_view src, std::string &dest, size_t max_output
     }
 }
 
-static bool case_eq_ascii(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) !=
-            std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 CompressionEncoding Compress::negotiate(
     std::string_view accept_encoding,
     const std::vector<CompressionEncoding> &preferred_encodings
@@ -138,8 +129,7 @@ CompressionEncoding Compress::negotiate(
             ? accept_encoding.substr(start)
             : accept_encoding.substr(start, comma - start);
 
-        while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) token.remove_prefix(1);
-        while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) token.remove_suffix(1);
+        token = trim_ows(token);
 
         if (!token.empty()) {
             std::string_view coding = token;
@@ -177,9 +167,9 @@ CompressionEncoding Compress::negotiate(
                 }
             }
 
-            if (case_eq_ascii(coding, "zstd")) {
+            if (case_insensitive_equal(coding, "zstd")) {
                 zstd_q = q;
-            } else if (case_eq_ascii(coding, "gzip")) {
+            } else if (case_insensitive_equal(coding, "gzip")) {
                 gzip_q = q;
             } else if (coding == "*") {
                 any_q = q;

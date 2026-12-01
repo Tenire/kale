@@ -24,9 +24,7 @@
 
 namespace kale {
 
-// Forward declaration of the built-in JSON DOM so that bind_json<DTO> can default J to
-// kale::Json without this header pulling in <kale/http/json.h>. Callers that do not
-// include json.h must spell the JSON type explicitly: bind_json<DTO, J>.
+// Include json.h when using the default DOM type.
 class Json;
 
 /**

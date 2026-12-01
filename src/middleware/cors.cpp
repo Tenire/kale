@@ -11,6 +11,7 @@
 
 #include <arpa/inet.h>
 
+#include "core/http_text.h"
 #include "kale/core/error_response.h"
 #include "kale/core/http_error.h"
 #include "kale/core/http_method.h"
@@ -19,12 +20,6 @@
 
 namespace kale {
 namespace {
-
-std::string_view trim_ows(std::string_view value) noexcept {
-    while (!value.empty() && (value.front() == 32 || value.front() == 9)) value.remove_prefix(1);
-    while (!value.empty() && (value.back() == 32 || value.back() == 9)) value.remove_suffix(1);
-    return value;
-}
 
 bool ascii_alpha(unsigned char c) noexcept {
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
@@ -99,24 +94,13 @@ bool single_header(const Context &ctx, std::string_view name, std::string_view &
     return !cursor.find(&header);
 }
 
-bool contains_token(std::string_view list, std::string_view token) noexcept {
-    while (!list.empty()) {
-        const auto comma = list.find(44);
-        const auto item = trim_ows(list.substr(0, comma));
-        if (item == "*" || case_insensitive_equal(item, token)) return true;
-        if (comma == std::string_view::npos) break;
-        list.remove_prefix(comma + 1);
-    }
-    return false;
-}
-
 void merge_vary(Context &ctx, std::string_view token) {
     protocol::HttpMessageHeader header;
     header.name = "Vary";
     header.name_len = 4;
     protocol::HttpHeaderCursor cursor(&ctx.raw_resp());
     while (cursor.find(&header)) {
-        if (contains_token({static_cast<const char *>(header.value), header.value_len}, token)) return;
+        if (vary_contains({static_cast<const char *>(header.value), header.value_len}, token)) return;
     }
     std::string value;
     protocol::HttpHeaderCursor all(&ctx.raw_resp());

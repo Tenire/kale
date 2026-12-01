@@ -1,4 +1,6 @@
 #include <kale/http/openapi.h>
+#include "core/http_text.h"
+#include "kale/core/internal/json_string.h"
 
 #include <charconv>
 #include <cstdio>
@@ -12,28 +14,7 @@ namespace {
 std::string escape_json_string(std::string_view s) {
     std::string res;
     res.reserve(s.size() + 2);
-    res.push_back('"');
-    for (char c : s) {
-        switch (c) {
-            case '"': res += "\\\""; break;
-            case '\\': res += "\\\\"; break;
-            case '\b': res += "\\b"; break;
-            case '\f': res += "\\f"; break;
-            case '\n': res += "\\n"; break;
-            case '\r': res += "\\r"; break;
-            case '\t': res += "\\t"; break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
-                    res += buf;
-                } else {
-                    res.push_back(c);
-                }
-                break;
-        }
-    }
-    res.push_back('"');
+    json_serialization::append_string(res, s);
     return res;
 }
 
@@ -42,7 +23,7 @@ std::string to_lower_method(HttpMethod method) {
     std::string res;
     res.reserve(m.size());
     for (char c : m) {
-        res.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        res.push_back(static_cast<char>(ascii_lower(c)));
     }
     return res;
 }

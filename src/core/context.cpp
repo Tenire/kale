@@ -1,5 +1,6 @@
 #include "kale/core/context.h"
 #include "kale/core/router.h"
+#include "core/http_text.h"
 #include <new>
 #include "stream_reply_adapter.h"
 #include <arpa/inet.h>
@@ -16,15 +17,6 @@ namespace kale {
 
 namespace {
 
-inline std::string_view trim_ows(std::string_view str) noexcept {
-    while (!str.empty() && (str.front() == ' ' || str.front() == '\t')) {
-        str.remove_prefix(1);
-    }
-    while (!str.empty() && (str.back() == ' ' || str.back() == '\t')) {
-        str.remove_suffix(1);
-    }
-    return str;
-}
 inline std::string_view unquote_cookie_value(std::string_view v) noexcept {
     if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
         v.remove_prefix(1);
@@ -50,39 +42,6 @@ void parse_cookie_pairs(std::string_view input, std::map<std::string, std::strin
         if (end == input.size()) break;
         input.remove_prefix(end + 1);
     }
-}
-
-inline bool url_decode_matches(std::string_view encoded, std::string_view target) noexcept {
-    if (encoded.find('%') == std::string_view::npos && encoded.find('+') == std::string_view::npos) {
-        return encoded == target;
-    }
-
-    auto hex_to_val = [](char ch) noexcept -> int {
-        if (ch >= '0' && ch <= '9') return ch - '0';
-        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-        return -1;
-    };
-
-    size_t i = 0;
-    size_t j = 0;
-    while (i < encoded.size() && j < target.size()) {
-        char c = encoded[i];
-        if (c == '%' && i + 2 < encoded.size()) {
-            int h1 = hex_to_val(encoded[i + 1]);
-            int h2 = hex_to_val(encoded[i + 2]);
-            if (h1 >= 0 && h2 >= 0) {
-                c = static_cast<char>((h1 << 4) | h2);
-                i += 2;
-            }
-        } else if (c == '+') {
-            c = ' ';
-        }
-        if (c != target[j]) return false;
-        ++i;
-        ++j;
-    }
-    return i == encoded.size() && j == target.size();
 }
 
 static bool aliases_output_body(const protocol::HttpResponse &raw, std::string_view payload) noexcept {
@@ -907,9 +866,15 @@ coke::NetworkReplyAwaiter Context::reply() {
     replied_ = true;
     sync_status_to_raw();
     const int status = status_code_;
-    const bool body_allowed = (status != 204 && status != 304 && (status < 100 || status >= 200));
-    if (body_allowed && !has_resp_header("Content-Length") && !has_resp_header("Transfer-Encoding")) {
-        set_header("Content-Length", std::to_string(resp_body_size()));
+    if (status == 304 && !has_resp_header("Content-Length")) {
+        // Latch Workflow's length flag to suppress its automatic Content-Length: 0 on 304.
+        set_header("Content-Length", "0");
+        erase_resp_header("Content-Length");
+    } else {
+        const bool body_allowed = (status != 204 && status != 304 && (status < 100 || status >= 200));
+        if (body_allowed && !has_resp_header("Content-Length") && !has_resp_header("Transfer-Encoding")) {
+            set_header("Content-Length", std::to_string(resp_body_size()));
+        }
     }
     return ctx_.reply();
 }

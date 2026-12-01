@@ -20,22 +20,7 @@ struct CaseInsensitiveLess {
     bool operator()(std::string_view lhs, std::string_view rhs) const noexcept;
 };
 
-inline bool case_insensitive_equal(std::string_view lhs, std::string_view rhs) noexcept {
-    if (lhs.size() != rhs.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < lhs.size(); ++i) {
-        const unsigned char c1 = static_cast<unsigned char>(lhs[i]);
-        const unsigned char c2 = static_cast<unsigned char>(rhs[i]);
-        const unsigned char lower1 = (c1 >= 'A' && c1 <= 'Z') ? static_cast<unsigned char>(c1 + ('a' - 'A')) : c1;
-        const unsigned char lower2 = (c2 >= 'A' && c2 <= 'Z') ? static_cast<unsigned char>(c2 + ('a' - 'A')) : c2;
-        if (lower1 != lower2) {
-            return false;
-        }
-    }
-    return true;
-}
-
+bool case_insensitive_equal(std::string_view lhs, std::string_view rhs) noexcept;
 
 bool is_valid_header_name(std::string_view name) noexcept;
 

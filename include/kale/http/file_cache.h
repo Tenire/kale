@@ -23,20 +23,19 @@ struct FileCacheEntry {
 };
 
 struct FileCacheConfig {
-    size_t capacity{1024};                    // Maximum retained entry count in LRU table
-    size_t max_file_size{4 * 1024 * 1024};    // 4 MB maximum per single file for memory caching
-    size_t max_cache_bytes{64 * 1024 * 1024}; // 64 MB maximum payload budget (0 = unlimited)
-    bool check_mtime{true};                   // Invalidate and reload if mtime or size changed
-    bool precompress{false};               // Pre-compute zstd/gzip variants on cache load
-    size_t min_compress_size{1024};        // Minimum file size in bytes for pre-compression
-    int zstd_level{9};                     // Zstd compression level for cached static assets
-    int gzip_level{6};                     // Gzip compression level for cached static assets
+    size_t capacity{1024};
+    size_t max_file_size{4 * 1024 * 1024};
+    size_t max_cache_bytes{64 * 1024 * 1024}; // Zero disables the byte limit.
+    bool check_mtime{true};
+    bool precompress{false};
+    size_t min_compress_size{1024};
+    int zstd_level{9};
+    int gzip_level{6};
 };
 
 /**
- * @brief In-memory LRU file cache with stampede protection.
- *
- * Resident cache budget tracks entries in the table, excluding externally pinned entries.
+ * @brief In-memory LRU file cache with coalesced loads.
+ * Resident byte accounting excludes payloads held only by readers.
  */
 class FileCache {
 public:
@@ -51,11 +50,8 @@ public:
     std::shared_ptr<const FileCacheEntry> get_resident(const std::string &path_key) const;
 
     /**
-     * @brief Asynchronously fetches entry from cache or loads it from open_fd.
-     *
-     * `open_fd` is borrowed and must remain open until the task completes; caller
-     * retains ownership and closes it. Files exceeding max_file_size are not cached.
-     * @return Shared cache entry, or nullptr on I/O error.
+     * @brief Reuses a cached entry or loads it from open_fd.
+     * Keep open_fd open until completion. Returns nullptr if the file cannot be loaded.
      */
     coke::Task<std::shared_ptr<const FileCacheEntry>> get_or_load(
         std::string path_key,

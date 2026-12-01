@@ -59,10 +59,12 @@ ResolvedByteRange resolve_byte_range(const ByteRangeSpec &spec, uint64_t total_s
 /// `parse_byte_range_spec` plus `resolve_byte_range`.
 ResolvedByteRange parse_byte_range(std::string_view range_header, uint64_t total_size) noexcept;
 
-/// Only a strong entity-tag or an HTTP-date not later than `last_modified` allows a partial response.
-bool evaluate_if_range(std::string_view if_range_header,
-                       std::string_view strong_etag,
-                       std::optional<std::time_t> last_modified = std::nullopt) noexcept;
+/// Evaluates a present `If-Range` field. An empty/OWS-only value is invalid and fails.
+/// Only a strong entity-tag match or an HTTP-date exactly equal to `strong_last_modified`
+/// allows a partial response; pass `std::nullopt` when the date is not proven strong.
+bool evaluate_if_range(std::string_view header,
+                       std::string_view etag,
+                       std::optional<std::time_t> strong_last_modified = std::nullopt) noexcept;
 
 /// Formats `bytes <start>-<end>/<total>` (inclusive bounds).
 std::string format_content_range(uint64_t start, uint64_t end, uint64_t total_size);

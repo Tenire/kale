@@ -831,4 +831,10 @@ TEST_CASE("url_encode RFC 3986 encoding and decode round-trip") {
     }
 }
 
+TEST_CASE("URL decoding preserves malformed escapes and distinguishes literal plus in paths") {
+    constexpr std::string_view input = "a+b%2Bc%G0%2%";
+    CHECK_EQ(kale::url_decode(input), "a b+c%G0%2%");
+    CHECK_EQ(kale::path_percent_decode(input), "a+b+c%G0%2%");
+}
+
 } // TEST_SUITE("core")

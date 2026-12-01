@@ -1,9 +1,9 @@
 #include "kale/core/error_response.h"
 #include "kale/core/context.h"
+#include "kale/core/internal/json_string.h"
 #include "kale/core/http_status.h"
 #include "kale/core/http_util.h"
 
-#include <cstdio>
 #include <string>
 #include <string_view>
 
@@ -47,34 +47,9 @@ std::string escape_bearer_realm(std::string_view realm) {
     return out;
 }
 
-void escape_json_to(std::string &out, std::string_view s) {
-    for (char c : s) {
-        switch (c) {
-        case '"': out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\b': out += "\\b"; break;
-        case '\f': out += "\\f"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default:
-            if (static_cast<unsigned char>(c) < 0x20) {
-                char buf[8];
-                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(static_cast<unsigned char>(c)));
-                out += buf;
-            } else {
-                out.push_back(c);
-            }
-            break;
-        }
-    }
-}
-
 } // namespace
 
-// ============================================================================
-// HttpError implementation
-// ============================================================================
+// --- HttpError ---
 
 HttpError::HttpError(int status, std::string message, std::string error_code, bool is_exposed)
     : std::runtime_error(std::move(message)),
@@ -181,9 +156,7 @@ HttpError HttpError::service_unavailable(std::string message, int retry_after_se
     return err;
 }
 
-// ============================================================================
-// Core Formatters and Defaults
-// ============================================================================
+// --- Response formatters ---
 
 void plain_text_error_formatter(Context &ctx, const ErrorContext &err_ctx) {
     const auto *policy_ptr = ctx.error_policy();
@@ -218,11 +191,10 @@ void standard_json_error_formatter(Context &ctx, const ErrorContext &err_ctx) {
     out.reserve(256);
     out += "{\"code\":";
     out += std::to_string(err_ctx.status_code);
-    out += ",\"error_code\":\"";
-    escape_json_to(out, err_ctx.error_code);
-    out += "\",\"message\":\"";
-    escape_json_to(out, err_ctx.message);
-    out += "\"";
+    out += ",\"error_code\":";
+    json_serialization::append_string(out, err_ctx.error_code);
+    out += ",\"message\":";
+    json_serialization::append_string(out, err_ctx.message);
 
     if (err_ctx.details != nullptr && !err_ctx.details->empty()) {
         out += ",\"details\":{";
@@ -230,11 +202,9 @@ void standard_json_error_formatter(Context &ctx, const ErrorContext &err_ctx) {
         for (const auto &[k, v] : *err_ctx.details) {
             if (!first) out += ",";
             first = false;
-            out += "\"";
-            escape_json_to(out, k);
-            out += "\":\"";
-            escape_json_to(out, v);
-            out += "\"";
+            json_serialization::append_string(out, k);
+            out.push_back(':');
+            json_serialization::append_string(out, v);
         }
         out += "}";
     }
@@ -252,19 +222,17 @@ void problem_details_error_formatter(Context &ctx, const ErrorContext &err_ctx) 
 
     std::string out;
     out.reserve(256);
-    out += "{\"type\":\"about:blank\",\"title\":\"";
-    escape_json_to(out, status_phrase(err_ctx.status_code));
-    out += "\",\"status\":";
+    out += "{\"type\":\"about:blank\",\"title\":";
+    json_serialization::append_string(out, status_phrase(err_ctx.status_code));
+    out += ",\"status\":";
     // Per RFC 9457 §3.1.2: "status" in problem details object MUST match HTTP status code
     out += std::to_string(http_status);
-    out += ",\"detail\":\"";
-    escape_json_to(out, err_ctx.message);
-    out += "\"";
+    out += ",\"detail\":";
+    json_serialization::append_string(out, err_ctx.message);
 
     if (!err_ctx.error_code.empty()) {
-        out += ",\"error_code\":\"";
-        escape_json_to(out, err_ctx.error_code);
-        out += "\"";
+        out += ",\"error_code\":";
+        json_serialization::append_string(out, err_ctx.error_code);
     }
 
     if (always_200) {
@@ -279,11 +247,9 @@ void problem_details_error_formatter(Context &ctx, const ErrorContext &err_ctx) 
         for (const auto &[k, v] : *err_ctx.details) {
             if (!first) out += ",";
             first = false;
-            out += "\"";
-            escape_json_to(out, k);
-            out += "\":\"";
-            escape_json_to(out, v);
-            out += "\"";
+            json_serialization::append_string(out, k);
+            out.push_back(':');
+            json_serialization::append_string(out, v);
         }
         out += "}";
     }
@@ -337,9 +303,7 @@ void apply_error_headers(Context &ctx, const HttpError::HeaderList &headers) {
     }
 }
 
-// ============================================================================
-// reply_error implementations
-// ============================================================================
+// --- Error dispatch ---
 
 namespace {
 

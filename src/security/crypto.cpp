@@ -1,4 +1,6 @@
 #include "kale/security/crypto.h"
+#include "core/http_text.h"
+#include "http/base64_codec.h"
 
 #include <climits>
 #include <stdexcept>
@@ -23,141 +25,6 @@ const EVP_MD *resolve_evp_md(DigestAlgorithm alg) {
     throw std::invalid_argument("Unsupported digest algorithm");
 }
 
-int hex_nibble(char c) noexcept {
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    return -1;
-}
-
-std::string encode_base64_impl(std::span<const uint8_t> data, const char *table, bool pad) {
-    if (data.empty()) {
-        return {};
-    }
-
-    const size_t full_groups = data.size() / 3;
-    const size_t rem = data.size() % 3;
-    size_t out_len = full_groups * 4;
-    if (rem > 0) {
-        out_len += pad ? 4 : (rem + 1);
-    }
-
-    std::string out;
-    out.reserve(out_len);
-
-    size_t i = 0;
-    while (i + 3 <= data.size()) {
-        const uint32_t triple =
-            (static_cast<uint32_t>(data[i]) << 16) |
-            (static_cast<uint32_t>(data[i + 1]) << 8) |
-            static_cast<uint32_t>(data[i + 2]);
-        out.push_back(table[(triple >> 18) & 0x3Fu]);
-        out.push_back(table[(triple >> 12) & 0x3Fu]);
-        out.push_back(table[(triple >> 6) & 0x3Fu]);
-        out.push_back(table[triple & 0x3Fu]);
-        i += 3;
-    }
-
-    if (rem == 1) {
-        const uint32_t triple = static_cast<uint32_t>(data[i]) << 16;
-        out.push_back(table[(triple >> 18) & 0x3Fu]);
-        out.push_back(table[(triple >> 12) & 0x3Fu]);
-        if (pad) {
-            out.push_back('=');
-            out.push_back('=');
-        }
-    } else if (rem == 2) {
-        const uint32_t triple =
-            (static_cast<uint32_t>(data[i]) << 16) |
-            (static_cast<uint32_t>(data[i + 1]) << 8);
-        out.push_back(table[(triple >> 18) & 0x3Fu]);
-        out.push_back(table[(triple >> 12) & 0x3Fu]);
-        out.push_back(table[(triple >> 6) & 0x3Fu]);
-        if (pad) {
-            out.push_back('=');
-        }
-    }
-
-    return out;
-}
-
-int decode_base64_char(char c, bool url) noexcept {
-    if (c >= 'A' && c <= 'Z') {
-        return c - 'A';
-    }
-    if (c >= 'a' && c <= 'z') {
-        return c - 'a' + 26;
-    }
-    if (c >= '0' && c <= '9') {
-        return c - '0' + 52;
-    }
-    if (c == (url ? '-' : '+')) {
-        return 62;
-    }
-    if (c == (url ? '_' : '/')) {
-        return 63;
-    }
-    return -1;
-}
-
-std::optional<std::vector<uint8_t>> decode_base64_impl(std::string_view encoded, bool url) {
-    if (encoded.empty()) {
-        return std::vector<uint8_t>{};
-    }
-
-    size_t data_len = encoded.size();
-    if (url) {
-        if (encoded.size() % 4 == 1) {
-            return std::nullopt;
-        }
-    } else {
-        const size_t pad_pos = encoded.find('=');
-        if (pad_pos != std::string_view::npos) {
-            data_len = pad_pos;
-            const size_t pad_len = encoded.size() - pad_pos;
-            if (encoded.size() % 4 != 0 || pad_len > 2 || data_len % 4 == 1) {
-                return std::nullopt;
-            }
-            for (size_t i = pad_pos; i < encoded.size(); ++i) {
-                if (encoded[i] != '=') {
-                    return std::nullopt;
-                }
-            }
-        } else if (data_len % 4 == 1) {
-            return std::nullopt;
-        }
-    }
-
-    std::vector<uint8_t> out;
-    out.reserve((data_len / 4) * 3 + (data_len % 4 == 0 ? 0 : (data_len % 4) - 1));
-
-    uint32_t buffer = 0;
-    int bits = 0;
-    for (size_t i = 0; i < data_len; ++i) {
-        const int val = decode_base64_char(encoded[i], url);
-        if (val < 0) {
-            return std::nullopt;
-        }
-        buffer = (buffer << 6) | static_cast<uint32_t>(val);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back(static_cast<uint8_t>((buffer >> bits) & 0xFFu));
-        }
-    }
-
-    if (bits != 0 && (buffer & ((1u << bits) - 1u)) != 0u) {
-        return std::nullopt;
-    }
-
-    return out;
-}
 
 } // namespace
 
@@ -257,8 +124,8 @@ std::optional<std::vector<uint8_t>> hex_decode(std::string_view hex) {
     std::vector<uint8_t> out;
     out.reserve(hex.size() / 2);
     for (size_t i = 0; i < hex.size(); i += 2) {
-        const int hi = hex_nibble(hex[i]);
-        const int lo = hex_nibble(hex[i + 1]);
+        const int hi = hex_digit(hex[i]);
+        const int lo = hex_digit(hex[i + 1]);
         if (hi < 0 || lo < 0) {
             return std::nullopt;
         }
@@ -268,23 +135,19 @@ std::optional<std::vector<uint8_t>> hex_decode(std::string_view hex) {
 }
 
 std::string base64_encode(std::span<const uint8_t> data, bool pad) {
-    static constexpr char kStdTable[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    return encode_base64_impl(data, kStdTable, pad);
+    return encode_base64_bytes(data, Base64Alphabet::Standard, pad);
 }
 
 std::optional<std::vector<uint8_t>> base64_decode(std::string_view encoded) {
-    return decode_base64_impl(encoded, false);
+    return decode_base64_bytes<std::vector<uint8_t>>(encoded, Base64Alphabet::Standard, Base64Padding::Optional);
 }
 
 std::string base64url_encode(std::span<const uint8_t> data) {
-    static constexpr char kUrlTable[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    return encode_base64_impl(data, kUrlTable, false);
+    return encode_base64_bytes(data, Base64Alphabet::Url, false);
 }
 
 std::optional<std::vector<uint8_t>> base64url_decode(std::string_view encoded) {
-    return decode_base64_impl(encoded, true);
+    return decode_base64_bytes<std::vector<uint8_t>>(encoded, Base64Alphabet::Url, Base64Padding::Forbidden);
 }
 
 } // namespace kale

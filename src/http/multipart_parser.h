@@ -1,9 +1,9 @@
 #ifndef KALE_SRC_MULTIPART_PARSER_H
 #define KALE_SRC_MULTIPART_PARSER_H
 
+#include "kale/core/http_util.h"
 #include "kale/http/multipart.h"
 
-#include <cctype>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -12,16 +12,6 @@ namespace kale {
 
 class MultiPartParser {
 public:
-    static bool case_eq(std::string_view s1, std::string_view s2) noexcept {
-        if (s1.size() != s2.size()) return false;
-        for (size_t i = 0; i < s1.size(); ++i) {
-            if (std::tolower(static_cast<unsigned char>(s1[i])) != std::tolower(static_cast<unsigned char>(s2[i]))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     static std::string_view extract_boundary(std::string_view content_type) {
         size_t pos = content_type.find(';');
         while (pos != std::string_view::npos) {
@@ -38,12 +28,12 @@ public:
                 value.remove_prefix(1);
                 const size_t quote = value.find('"');
                 if (quote == std::string_view::npos) return {};
-                if (case_eq(key, "boundary")) return value.substr(0, quote);
+                if (case_insensitive_equal(key, "boundary")) return value.substr(0, quote);
                 pos = content_type.find(';', equals + 2 + quote);
             } else {
                 value = value.substr(0, value.find(';'));
                 while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
-                if (case_eq(key, "boundary")) return value;
+                if (case_insensitive_equal(key, "boundary")) return value;
                 pos = semi;
             }
         }
@@ -207,7 +197,7 @@ public:
                     std::string_view v = line.substr(colon + 1);
                     while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
 
-                    if (case_eq(k, "Content-Disposition")) {
+                    if (case_insensitive_equal(k, "Content-Disposition")) {
                         std::string_view n = extract_disposition_param(v, "name=");
                         if (!n.empty()) part_name = n;
                         std::string_view fn = extract_disposition_param(v, "filename=");
@@ -265,9 +255,9 @@ private:
                 std::string_view v = line.substr(colon + 1);
                 while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
 
-                if (case_eq(k, "Content-Disposition")) {
+                if (case_insensitive_equal(k, "Content-Disposition")) {
                     parse_disposition(v, file);
-                } else if (case_eq(k, "Content-Type")) {
+                } else if (case_insensitive_equal(k, "Content-Type")) {
                     file.content_type = std::string(v);
                 }
             }

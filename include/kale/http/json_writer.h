@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <utility>
 
+#include <kale/core/internal/json_string.h>
 #include <kale/http/field_desc.h>
 #include <kale/http/json.h>
 
@@ -32,9 +33,7 @@ struct JsonWriteOptions {
     OptionalNullPolicy optional_null{OptionalNullPolicy::Omit};
 };
 
-// ============================================================================
-// DOM construction: DTO -> J
-// ============================================================================
+// --- DOM construction ---
 
 template <typename DTO, typename J = Json>
     requires HasKaleFields<DTO>
@@ -244,9 +243,7 @@ inline J to_json(const DTO &dto, JsonWriteOptions opts) {
     return obj;
 }
 
-// ============================================================================
-// Direct serialization: DTO -> std::string (no intermediate DOM)
-// ============================================================================
+// --- Direct serialization ---
 
 inline void dump_json_indent(std::string &out, int spaces, int level) {
     if (spaces <= 0) {
@@ -254,45 +251,6 @@ inline void dump_json_indent(std::string &out, int spaces, int level) {
     }
     out.push_back('\n');
     out.append(static_cast<std::size_t>(spaces) * static_cast<std::size_t>(level), ' ');
-}
-
-inline void dump_json_escaped(std::string &out, std::string_view text) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    out.push_back('"');
-    std::size_t run_start = 0;
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        const unsigned char ch = static_cast<unsigned char>(text[i]);
-        const char *escape = nullptr;
-        switch (ch) {
-            case '"': escape = "\\\""; break;
-            case '\\': escape = "\\\\"; break;
-            case '\b': escape = "\\b"; break;
-            case '\f': escape = "\\f"; break;
-            case '\n': escape = "\\n"; break;
-            case '\r': escape = "\\r"; break;
-            case '\t': escape = "\\t"; break;
-            default: break;
-        }
-        if (escape != nullptr) {
-            if (i > run_start) {
-                out.append(text.data() + run_start, i - run_start);
-            }
-            out.append(escape);
-            run_start = i + 1;
-        } else if (ch < 0x20) {
-            if (i > run_start) {
-                out.append(text.data() + run_start, i - run_start);
-            }
-            const char unicode_escape[6] = {
-                '\\', 'u', '0', '0', kHex[ch >> 4], kHex[ch & 0x0F]};
-            out.append(unicode_escape, sizeof(unicode_escape));
-            run_start = i + 1;
-        }
-    }
-    if (text.size() > run_start) {
-        out.append(text.data() + run_start, text.size() - run_start);
-    }
-    out.push_back('"');
 }
 
 template <typename U>
@@ -386,7 +344,7 @@ inline void dump_json_field(std::string &out,
     }
     dump_json_indent(out, spaces, level + 1);
     first = false;
-    dump_json_escaped(out, field.key);
+    json_serialization::append_string(out, field.key);
     if (spaces > 0) {
         out.append(": ");
     } else {
@@ -428,12 +386,12 @@ inline void dump_json_value(std::string &out,
     } else if constexpr ((std::integral<V> && !std::same_as<V, bool>) || std::floating_point<V>) {
         dump_json_number(out, value);
     } else if constexpr (std::same_as<V, std::string> || is_string_view_v<V>) {
-        dump_json_escaped(out, std::string_view(value));
+        json_serialization::append_string(out, std::string_view(value));
     } else if constexpr (std::same_as<V, const char *> || std::same_as<V, char *>) {
         if (value == nullptr) {
             out.append("null");
         } else {
-            dump_json_escaped(out, std::string_view(value));
+            json_serialization::append_string(out, std::string_view(value));
         }
     } else if constexpr (std::same_as<V, std::nullptr_t>) {
         out.append("null");

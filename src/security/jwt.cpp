@@ -1,4 +1,5 @@
 #include "kale/security/jwt.h"
+#include "kale/security/crypto.h"
 #include "kale/core/error_response.h"
 #include "kale/core/http_error.h"
 
@@ -979,17 +980,17 @@ JwtError verify_hmac_signature(
         if (secret.size() < 32) return JwtError::KeyInvalid;
         if (sig_b64.size() != 43) return JwtError::SignatureMismatch;
         std::string expected_sig = CryptoUtil::hmac_sha256_base64url(signing_input, secret);
-        return CryptoUtil::constant_time_equals(sig_b64, expected_sig) ? JwtError::None : JwtError::SignatureMismatch;
+        return constant_time_equals(sig_b64, expected_sig) ? JwtError::None : JwtError::SignatureMismatch;
     } else if (alg == JwtAlgorithm::HS384) {
         if (secret.size() < 48) return JwtError::KeyInvalid;
         if (sig_b64.size() != 64) return JwtError::SignatureMismatch;
         std::string expected_sig = CryptoUtil::hmac_sha384_base64url(signing_input, secret);
-        return CryptoUtil::constant_time_equals(sig_b64, expected_sig) ? JwtError::None : JwtError::SignatureMismatch;
+        return constant_time_equals(sig_b64, expected_sig) ? JwtError::None : JwtError::SignatureMismatch;
     } else if (alg == JwtAlgorithm::HS512) {
         if (secret.size() < 64) return JwtError::KeyInvalid;
         if (sig_b64.size() != 86) return JwtError::SignatureMismatch;
         std::string expected_sig = CryptoUtil::hmac_sha512_base64url(signing_input, secret);
-        return CryptoUtil::constant_time_equals(sig_b64, expected_sig) ? JwtError::None : JwtError::SignatureMismatch;
+        return constant_time_equals(sig_b64, expected_sig) ? JwtError::None : JwtError::SignatureMismatch;
     }
     return JwtError::AlgorithmNotAllowed;
 }

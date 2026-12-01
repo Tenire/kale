@@ -1,4 +1,6 @@
 #include "kale/security/csrf.h"
+#include "kale/security/crypto.h"
+#include "core/http_text.h"
 #include "kale/core/error_response.h"
 #include "kale/core/http_error.h"
 
@@ -18,26 +20,10 @@
 namespace kale {
 namespace {
 
-std::string_view trim_ows(std::string_view sv) {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
-        sv.remove_prefix(1);
-    }
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
-        sv.remove_suffix(1);
-    }
-    return sv;
-}
-
 std::string ascii_tolower(std::string_view sv) {
     std::string out;
     out.reserve(sv.size());
-    for (unsigned char c : sv) {
-        if (c >= 'A' && c <= 'Z') {
-            out.push_back(static_cast<char>(c - 'A' + 'a'));
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
+    for (unsigned char c : sv) out.push_back(static_cast<char>(ascii_lower(c)));
     return out;
 }
 
@@ -137,7 +123,7 @@ bool verify_csrf_token(std::string_view token, std::string_view secret) {
     }
 
     std::string expected_sig = CryptoUtil::hmac_sha256_base64url(entropy, secret);
-    return CryptoUtil::constant_time_equals(given_sig, expected_sig);
+    return constant_time_equals(given_sig, expected_sig);
 }
 
 Middleware csrf(CsrfConfig config) {
@@ -212,18 +198,14 @@ Middleware csrf(CsrfConfig config) {
                     if (semi == std::string_view::npos) cookie_hdr = {};
                     else cookie_hdr.remove_prefix(semi + 1);
 
-                    while (!pair.empty() && (pair.front() == ' ' || pair.front() == '\t')) pair.remove_prefix(1);
-                    while (!pair.empty() && (pair.back() == ' ' || pair.back() == '\t')) pair.remove_suffix(1);
+                    pair = trim_ows(pair);
 
                     auto eq = pair.find('=');
                     if (eq != std::string_view::npos) {
                         std::string_view cname = pair.substr(0, eq);
                         while (!cname.empty() && (cname.back() == ' ' || cname.back() == '\t')) cname.remove_suffix(1);
                         if (cname == cfg.cookie_name) {
-                            std::string_view cval = pair.substr(eq + 1);
-                            while (!cval.empty() && (cval.front() == ' ' || cval.front() == '\t')) cval.remove_prefix(1);
-                            while (!cval.empty() && (cval.back() == ' ' || cval.back() == '\t')) cval.remove_suffix(1);
-                            cookie_tokens.emplace_back(cval);
+                            cookie_tokens.emplace_back(trim_ows(pair.substr(eq + 1)));
                         }
                     }
                 }
@@ -397,7 +379,7 @@ Middleware csrf(CsrfConfig config) {
 
             if (submitted_token.empty() ||
                 !verify_csrf_token(submitted_token, cfg.secret) ||
-                !CryptoUtil::constant_time_equals(submitted_token, cookie_token)) {
+                !constant_time_equals(submitted_token, cookie_token)) {
                 fail_reason = "token_mismatch";
                 return false;
             }

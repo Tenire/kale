@@ -1,5 +1,6 @@
 #include "kale/security/signed_cookie.h"
 #include "kale/core/context.h"
+#include "kale/security/crypto.h"
 #include "security/crypto_util.h"
 #include <charconv>
 
@@ -26,7 +27,7 @@ std::optional<std::string> unsign_cookie_value(std::string_view signed_val, std:
 
     std::string expected_sig = CryptoUtil::hmac_sha256_base64url(raw_val, secret);
 
-    if (!CryptoUtil::constant_time_equals(actual_sig, expected_sig)) {
+    if (!constant_time_equals(actual_sig, expected_sig)) {
         return std::nullopt;
     }
 
@@ -93,7 +94,7 @@ std::optional<std::string> unsign_cookie_value_with_ttl(
     std::string_view actual_sig = signed_val.substr(last_dot + 1);
 
     std::string expected_sig = CryptoUtil::hmac_sha256_base64url(payload_with_ts, secret);
-    if (!CryptoUtil::constant_time_equals(actual_sig, expected_sig)) {
+    if (!constant_time_equals(actual_sig, expected_sig)) {
         return std::nullopt;
     }
 

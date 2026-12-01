@@ -117,9 +117,10 @@ coke::Task<void> serve_resolved_file(
     bool handle_range = false;
     ResolvedByteRange resolved_range;
     if (status_code == HttpStatus::OK && ctx.method() == HttpMethod::GET && ctx.has_header("Range")) {
-        const std::string_view if_range_header =
-            ctx.has_header("If-Range") ? ctx.header_view("If-Range") : std::string_view{};
-        if (evaluate_if_range(if_range_header, raw_etag, mtime.tv_sec)) {
+        // File mtimes are not strong validators.
+        const bool if_range_allows = !ctx.has_header("If-Range") ||
+            evaluate_if_range(ctx.header_view("If-Range"), raw_etag);
+        if (if_range_allows) {
             resolved_range = parse_byte_range(ctx.header_view("Range"), file_size);
             handle_range = resolved_range.status != ByteRangeResolveStatus::Absent;
         }
@@ -145,7 +146,11 @@ coke::Task<void> serve_resolved_file(
     std::string selected_etag = make_representation_etag(raw_etag, content_encoding);
 
     if (status_code == HttpStatus::OK) {
-        const ConditionalResult cond = evaluate_preconditions(ctx, selected_etag, mtime.tv_sec);
+        const ConditionalResult cond = evaluate_preconditions(
+            ctx,
+            selected_etag,
+            RepresentationPresence::Present,
+            mtime.tv_sec);
         if (cond == ConditionalResult::PreconditionFailed) {
             if (fd.get() >= 0) co_await fd.close();
             ctx.set_status(412).string("Precondition Failed");

@@ -5,22 +5,13 @@
 #include <string_view>
 #include <utility>
 
+#include "core/http_text.h"
 #include "kale/core/compress.h"
 #include "kale/core/http_util.h"
 
 namespace kale {
 
 namespace {
-
-inline std::string_view trim_ows(std::string_view str) noexcept {
-    while (!str.empty() && (str.front() == ' ' || str.front() == '\t')) {
-        str.remove_prefix(1);
-    }
-    while (!str.empty() && (str.back() == ' ' || str.back() == '\t')) {
-        str.remove_suffix(1);
-    }
-    return str;
-}
 
 inline bool case_insensitive_starts_with(std::string_view str, std::string_view prefix) noexcept {
     if (str.size() < prefix.size()) {
@@ -34,28 +25,6 @@ inline bool case_insensitive_ends_with(std::string_view str, std::string_view su
         return false;
     }
     return case_insensitive_equal(str.substr(str.size() - suffix.size()), suffix);
-}
-
-inline bool vary_contains_accept_encoding(std::string_view vary) noexcept {
-    if (vary == "*") {
-        return true;
-    }
-    size_t start = 0;
-    while (start < vary.size()) {
-        const size_t comma = vary.find(',', start);
-        std::string_view token = (comma == std::string_view::npos)
-            ? vary.substr(start)
-            : vary.substr(start, comma - start);
-        token = trim_ows(token);
-        if (token == "*" || case_insensitive_equal(token, "Accept-Encoding")) {
-            return true;
-        }
-        if (comma == std::string_view::npos) {
-            break;
-        }
-        start = comma + 1;
-    }
-    return false;
 }
 
 } // namespace
@@ -138,8 +107,6 @@ bool compress_response(Context &ctx, const CompressConfig &config) {
         return false;
     }
 
-    // Replace native output body with compressed payload.
-    // On native allocation failure, fail explicitly via std::bad_alloc rather than returning false.
     ctx.raw_resp().clear_output_body();
     if (!ctx.raw_resp().append_output_body(compressed.data(), compressed.size())) {
         throw std::bad_alloc();
@@ -150,7 +117,7 @@ bool compress_response(Context &ctx, const CompressConfig &config) {
     const auto vary = ctx.resp_header("Vary");
     if (vary.empty()) {
         ctx.set_header("Vary", "Accept-Encoding");
-    } else if (!vary_contains_accept_encoding(vary)) {
+    } else if (!vary_contains(vary, "Accept-Encoding")) {
         ctx.set_header("Vary", std::string(vary) + ", Accept-Encoding");
     }
     return true;

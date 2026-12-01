@@ -491,25 +491,15 @@ struct BearerAuthConfig {
     std::string resource_metadata;
     std::vector<std::string> skip_paths;
 
-    // Optional custom unauthorized response handler
     std::function<void(Context &ctx, JwtError err)> on_unauthorized;
 
-    // Optional opaque bearer token verifier (replaces JWT verification when set)
+    // Opaque mode bypasses JWT verification and key resolution.
     BearerTokenVerifier token_verifier{};
 };
 
-/**
- * Creates Bearer authentication middleware adhering to RFC 6750.
- * In JWT mode, verifies the token and attaches VerifiedJwtClaims to Context on success.
- * When token_verifier is set, runs in opaque bearer token mode instead of JWT verification
- * without consulting key_resolver or modifying VerifiedJwtClaims attachments.
- * Responds with 401 on failure.
- */
+// JWT mode attaches VerifiedJwtClaims. Opaque mode does not modify that attachment.
 Middleware bearer_auth(BearerAuthConfig config);
-/**
- * Retrieves verified claims injected into Context by bearer_auth middleware.
- * Returns nullptr if authentication was not performed or failed.
- */
+// Returns nullptr when no verified claims were attached.
 const VerifiedJwtClaims* get_jwt_claims(const Context &ctx) noexcept;
 
 } // namespace kale

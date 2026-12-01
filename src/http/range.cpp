@@ -1,5 +1,7 @@
 #include "kale/http/range.h"
 
+#include "core/http_text.h"
+#include "kale/core/http_util.h"
 #include "kale/core/context.h"
 #include "kale/core/error_response.h"
 #include "kale/core/http_error.h"
@@ -10,32 +12,6 @@
 
 namespace kale {
 namespace {
-
-constexpr bool is_ows(char c) noexcept {
-    return c == ' ' || c == '\t';
-}
-
-std::string_view trim_ows(std::string_view text) noexcept {
-    while (!text.empty() && is_ows(text.front())) text.remove_prefix(1);
-    while (!text.empty() && is_ows(text.back())) text.remove_suffix(1);
-    return text;
-}
-
-char ascii_lower(char c) noexcept {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-bool ascii_iequals(std::string_view lhs, std::string_view rhs) noexcept {
-    if (lhs.size() != rhs.size()) return false;
-    for (size_t i = 0; i < lhs.size(); ++i) {
-        if (ascii_lower(lhs[i]) != ascii_lower(rhs[i])) return false;
-    }
-    return true;
-}
-
-bool ascii_istarts_with(std::string_view text, std::string_view prefix) noexcept {
-    return text.size() >= prefix.size() && ascii_iequals(text.substr(0, prefix.size()), prefix);
-}
 
 // Saturates at UINT64_MAX so oversized offsets clamp instead of wrapping.
 bool parse_decimal(std::string_view text, uint64_t &value) noexcept {
@@ -55,10 +31,6 @@ bool parse_decimal(std::string_view text, uint64_t &value) noexcept {
     return true;
 }
 
-bool is_weak_validator(std::string_view tag) noexcept {
-    return ascii_istarts_with(tag, "W/");
-}
-
 } // namespace
 
 ByteRangeSpec parse_byte_range_spec(std::string_view range_header) noexcept {
@@ -69,13 +41,13 @@ ByteRangeSpec parse_byte_range_spec(std::string_view range_header) noexcept {
     const size_t equals = range_header.find('=');
     if (equals == std::string_view::npos) {
         // A bare `bytes` token is malformed; other bare tokens are unsupported units.
-        spec.status = ascii_iequals(range_header, "bytes")
+        spec.status = case_insensitive_equal(range_header, "bytes")
                           ? ByteRangeSpecStatus::Invalid
                           : ByteRangeSpecStatus::Absent;
         return spec;
     }
 
-    if (!ascii_iequals(trim_ows(range_header.substr(0, equals)), "bytes")) {
+    if (!case_insensitive_equal(trim_ows(range_header.substr(0, equals)), "bytes")) {
         return spec;
     }
 
@@ -184,22 +156,20 @@ ResolvedByteRange parse_byte_range(std::string_view range_header, uint64_t total
 }
 
 bool evaluate_if_range(std::string_view if_range_header,
-                       std::string_view strong_etag,
-                       std::optional<std::time_t> last_modified) noexcept {
+                       std::string_view etag,
+                       std::optional<std::time_t> strong_last_modified) noexcept {
     if_range_header = trim_ows(if_range_header);
-    if (if_range_header.empty()) return true;
-    if (is_weak_validator(if_range_header)) return false;
+    if (if_range_header.empty()) return false;
 
-    if (if_range_header.front() == '"') {
-        if (if_range_header.size() < 2 || if_range_header.back() != '"') return false;
-        if (is_weak_validator(strong_etag)) return false;
-        return if_range_header == strong_etag;
+    const bool is_entity_tag = if_range_header.front() == '"' ||
+                               if_range_header.starts_with("W/");
+    if (is_entity_tag) {
+        return etag_strong_match(if_range_header, etag);
     }
 
     const auto if_range_date = parse_http_date(if_range_header);
-    if (!if_range_date.has_value()) return false;
-    if (!last_modified.has_value()) return false;
-    return *last_modified <= *if_range_date;
+    if (!if_range_date.has_value() || !strong_last_modified.has_value()) return false;
+    return *if_range_date == *strong_last_modified;
 }
 
 std::string format_content_range(uint64_t start, uint64_t end, uint64_t total_size) {

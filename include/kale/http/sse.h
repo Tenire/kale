@@ -11,9 +11,6 @@
 namespace kale {
 
 class Context;
-/**
- * @brief Exception thrown when attempting to send on a closed or disconnected SSE stream.
- */
 class DeadStreamLoopException : public std::runtime_error {
 public:
     explicit DeadStreamLoopException(std::string path, size_t send_count = 0)
@@ -61,17 +58,12 @@ public:
     }
 
     /**
-     * @brief Consumes string payloads until the queue is closed or transport terminates.
-     *
-     * Commits stream headers immediately. Transport disconnect closes the supplied queue
-     * (which must be dedicated to this subscriber) and terminates without drain; application
-     * queue close drains remaining items.
+     * @brief Consumes a dedicated subscriber queue and commits headers immediately.
+     * Application closure drains queued items; disconnect closes the queue without draining.
      */
     coke::Task<void> consume(std::shared_ptr<coke::Queue<std::string>> queue);
 
-    /**
-     * @brief Consumes structured SseEvent items from a dedicated per-subscriber queue.
-     */
+    // Same queue lifetime and close semantics as the string overload.
     coke::Task<void> consume(std::shared_ptr<coke::Queue<SseEvent>> queue);
     bool is_connected() const noexcept;
     coke::Task<void> close();
