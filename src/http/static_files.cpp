@@ -19,6 +19,7 @@
 
 #include "coke/fileio.h"
 #include "coke/go.h"
+#include "core/path_segments.h"
 #include "kale/core/compress.h"
 #include "kale/core/context.h"
 #include "kale/core/router.h"
@@ -299,30 +300,15 @@ Handler make_static_files_handler(StaticFilesConfig config,
             co_return;
         }
 
-        std::string cleaned = PathUtil::clean_path(rel_path);
-        if (cleaned == ".." || cleaned.starts_with("../")) {
-            reply_error(ctx, HttpError::forbidden("Forbidden: Path traversal detected"));
-            co_return;
-        }
-
         std::vector<std::string> comps;
-        {
-            size_t start = 0;
-            while (start < rel_path.size()) {
-                while (start < rel_path.size() && rel_path[start] == '/') ++start;
-                if (start >= rel_path.size()) break;
-                size_t end = rel_path.find('/', start);
-                if (end == std::string::npos) end = rel_path.size();
-                std::string comp = rel_path.substr(start, end - start);
-                if (comp == "..") {
-                    reply_error(ctx, HttpError::forbidden("Forbidden: Path traversal detected"));
-                    co_return;
-                }
-                if (comp != "." && !comp.empty()) {
-                    comps.push_back(std::move(comp));
-                }
-                start = end;
+        std::string_view remaining(rel_path);
+        for (auto part = detail::next_path_segment(remaining); !part.empty();
+             part = detail::next_path_segment(remaining)) {
+            if (part == "..") {
+                reply_error(ctx, HttpError::forbidden("Forbidden: Path traversal detected"));
+                co_return;
             }
+            comps.emplace_back(part);
         }
 
         bool ends_with_slash = (!rel_path.empty() && rel_path.back() == '/') ||

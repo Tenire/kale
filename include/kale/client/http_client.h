@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
 #include <utility>
 #include <vector>
 #include "coke/task.h"
@@ -17,6 +18,17 @@
 namespace kale {
 
 class Json;
+
+using EndpointPolicy = std::function<bool(const struct sockaddr *addr, socklen_t addrlen)>;
+
+struct HttpTlsOptions {
+    bool verify_peer{false};
+    bool verify_hostname{false};
+    std::string ca_file{};
+    std::string ca_path{};
+    bool use_default_ca_paths{true};
+};
+
 struct HttpClientOptions {
     // The incremental backend has no per-request TCP connect-timeout control.
     std::chrono::milliseconds connect_timeout{3000};
@@ -28,6 +40,8 @@ struct HttpClientOptions {
     int max_retries{0};
     std::size_t default_max_body_bytes{16 * 1024 * 1024};
     std::string proxy_url{};
+    HttpTlsOptions tls{};
+    EndpointPolicy endpoint_policy{};
 };
 
 class HttpClientError : public std::runtime_error {
@@ -116,15 +130,21 @@ class HttpClientRequest {
 public:
     HttpClientRequest(std::string method, std::string url, HttpClientOptions options);
 
-    HttpClientRequest &header(std::string key, std::string value);
-    HttpClientRequest &headers(std::vector<std::pair<std::string, std::string>> hdrs);
-    HttpClientRequest &body(std::string data);
-    HttpClientRequest &body(std::string data, std::string content_type);
-    HttpClientRequest &json(const Json &j);
-    HttpClientRequest &json(std::string_view raw_json);
+    HttpClientRequest &header(std::string key, std::string value) &;
+    HttpClientRequest &&header(std::string key, std::string value) &&;
+    HttpClientRequest &headers(std::vector<std::pair<std::string, std::string>> hdrs) &;
+    HttpClientRequest &&headers(std::vector<std::pair<std::string, std::string>> hdrs) &&;
+    HttpClientRequest &body(std::string data) &;
+    HttpClientRequest &&body(std::string data) &&;
+    HttpClientRequest &body(std::string data, std::string content_type) &;
+    HttpClientRequest &&body(std::string data, std::string content_type) &&;
+    HttpClientRequest &json(const Json &j) &;
+    HttpClientRequest &&json(const Json &j) &&;
+    HttpClientRequest &json(std::string_view raw_json) &;
+    HttpClientRequest &&json(std::string_view raw_json) &&;
 
     template <typename Rep, typename Period>
-    HttpClientRequest &timeout(std::chrono::duration<Rep, Period> d) {
+    HttpClientRequest &timeout(std::chrono::duration<Rep, Period> d) & {
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(d);
         connect_timeout_ = ms;
         send_timeout_ = ms;
@@ -133,53 +153,141 @@ public:
         return *this;
     }
 
+    template <typename Rep, typename Period>
+    HttpClientRequest &&timeout(std::chrono::duration<Rep, Period> d) && {
+        return std::move(this->timeout(d));
+    }
+
     // The incremental backend has no per-request TCP connect-timeout control.
     template <typename Rep, typename Period>
-    HttpClientRequest &connect_timeout(std::chrono::duration<Rep, Period> d) {
+    HttpClientRequest &connect_timeout(std::chrono::duration<Rep, Period> d) & {
         connect_timeout_ = std::chrono::duration_cast<std::chrono::milliseconds>(d);
         return *this;
     }
 
     template <typename Rep, typename Period>
-    HttpClientRequest &send_timeout(std::chrono::duration<Rep, Period> d) {
+    HttpClientRequest &&connect_timeout(std::chrono::duration<Rep, Period> d) && {
+        return std::move(this->connect_timeout(d));
+    }
+
+    template <typename Rep, typename Period>
+    HttpClientRequest &send_timeout(std::chrono::duration<Rep, Period> d) & {
         send_timeout_ = std::chrono::duration_cast<std::chrono::milliseconds>(d);
         return *this;
     }
 
     template <typename Rep, typename Period>
-    HttpClientRequest &receive_timeout(std::chrono::duration<Rep, Period> d) {
+    HttpClientRequest &&send_timeout(std::chrono::duration<Rep, Period> d) && {
+        return std::move(this->send_timeout(d));
+    }
+
+    template <typename Rep, typename Period>
+    HttpClientRequest &receive_timeout(std::chrono::duration<Rep, Period> d) & {
         receive_timeout_ = std::chrono::duration_cast<std::chrono::milliseconds>(d);
         return *this;
     }
 
     template <typename Rep, typename Period>
-    HttpClientRequest &total_timeout(std::chrono::duration<Rep, Period> d) {
+    HttpClientRequest &&receive_timeout(std::chrono::duration<Rep, Period> d) && {
+        return std::move(this->receive_timeout(d));
+    }
+
+    template <typename Rep, typename Period>
+    HttpClientRequest &total_timeout(std::chrono::duration<Rep, Period> d) & {
         total_timeout_ = std::chrono::duration_cast<std::chrono::milliseconds>(d);
         return *this;
     }
 
-    HttpClientRequest &max_body_bytes(std::size_t bytes) {
+    template <typename Rep, typename Period>
+    HttpClientRequest &&total_timeout(std::chrono::duration<Rep, Period> d) && {
+        return std::move(this->total_timeout(d));
+    }
+
+    HttpClientRequest &max_body_bytes(std::size_t bytes) & {
         max_body_bytes_ = bytes;
         return *this;
     }
 
-    HttpClientRequest &follow_redirects(int max_redirects) {
+    HttpClientRequest &&max_body_bytes(std::size_t bytes) && {
+        return std::move(this->max_body_bytes(bytes));
+    }
+
+    HttpClientRequest &follow_redirects(int max_redirects) & {
         max_redirects_ = max_redirects;
         return *this;
     }
 
-    HttpClientRequest &retry(int max_retries) {
+    HttpClientRequest &&follow_redirects(int max_redirects) && {
+        return std::move(this->follow_redirects(max_redirects));
+    }
+
+    HttpClientRequest &retry(int max_retries) & {
         max_retries_ = max_retries;
         return *this;
     }
+
+    HttpClientRequest &&retry(int max_retries) && {
+        return std::move(this->retry(max_retries));
+    }
+
+    HttpClientRequest &tls(HttpTlsOptions tls_options) & {
+        tls_ = std::move(tls_options);
+        return *this;
+    }
+
+    HttpClientRequest &&tls(HttpTlsOptions tls_options) && {
+        return std::move(this->tls(std::move(tls_options)));
+    }
+
+    HttpClientRequest &verify_tls(bool enable = true) & {
+        tls_.verify_peer = enable;
+        tls_.verify_hostname = enable;
+        return *this;
+    }
+
+    HttpClientRequest &&verify_tls(bool enable = true) && {
+        return std::move(this->verify_tls(enable));
+    }
+
+    HttpClientRequest &ca_file(std::string path) & {
+        tls_.ca_file = std::move(path);
+        return *this;
+    }
+
+    HttpClientRequest &&ca_file(std::string path) && {
+        return std::move(this->ca_file(std::move(path)));
+    }
+
+    HttpClientRequest &ca_path(std::string path) & {
+        tls_.ca_path = std::move(path);
+        return *this;
+    }
+
+    HttpClientRequest &&ca_path(std::string path) && {
+        return std::move(this->ca_path(std::move(path)));
+    }
+
+    HttpClientRequest &endpoint_policy(EndpointPolicy policy) & {
+        endpoint_policy_ = std::move(policy);
+        return *this;
+    }
+
+    HttpClientRequest &&endpoint_policy(EndpointPolicy policy) && {
+        return std::move(this->endpoint_policy(std::move(policy)));
+    }
+
     const std::string &url() const noexcept { return url_; }
     const std::string &method() const noexcept { return method_; }
     const std::vector<std::pair<std::string, std::string>> &headers() const noexcept { return headers_; }
     const std::string &body_data() const noexcept { return body_; }
 
     coke::Task<HttpClientResponse> send();
+    coke::Task<HttpClientResponse> send_owned() &&;
 
 private:
+    static coke::Task<HttpClientResponse> execute_request(HttpClientRequest &req, bool move_body);
+    static coke::Task<HttpClientResponse> execute_request_owned(HttpClientRequest req);
+
     std::string method_;
     std::string url_;
     HttpClientOptions options_;
@@ -192,6 +300,8 @@ private:
     std::size_t max_body_bytes_;
     int max_redirects_;
     int max_retries_;
+    HttpTlsOptions tls_;
+    EndpointPolicy endpoint_policy_;
 };
 
 class HttpClient {

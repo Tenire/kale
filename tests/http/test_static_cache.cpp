@@ -2,6 +2,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <future>
+#include <mutex>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -11,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 #include "coke/http/http_client.h"
 #include "coke/task.h"
@@ -26,6 +30,41 @@
 #include "kale/http/static_files.h"
 #include "workflow/HttpUtil.h"
 #include "workflow/WFTaskFactory.h"
+
+// Supply this executable's FileCache definitions before the linker searches
+// libkale_http. The normal library has no checkpoint or test dependency.
+#define KALE_TEST_FILE_CACHE_HASH
+#include "http/file_cache.cpp"
+#undef KALE_TEST_FILE_CACHE_HASH
+
+namespace {
+
+constexpr std::string_view cold_hash_payload = "static-cache-cold-hash-checkpoint";
+constexpr auto hash_test_deadline = std::chrono::seconds(5);
+
+struct HashPause {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool armed{false};
+    bool entered{false};
+    bool released{false};
+    bool expired{false};
+};
+
+HashPause hash_pause;
+
+} // namespace
+
+void kale::test_file_cache_before_hash(std::string_view content) {
+    if (content != cold_hash_payload) return;
+    std::unique_lock lock(hash_pause.mutex);
+    if (!hash_pause.armed) return;
+    hash_pause.entered = true;
+    hash_pause.cv.notify_all();
+    if (!hash_pause.cv.wait_for(lock, 3 * hash_test_deadline, [] { return hash_pause.released; })) {
+        hash_pause.expired = true;
+    }
+}
 
 namespace {
 
@@ -784,4 +823,573 @@ TEST_CASE("StaticFiles: serve_cached_file, SPA routing composition, and custom s
     CHECK_EQ(res_custom_404.status, 404);
     CHECK_EQ(res_custom_404.body, error_html);
 }
+
+TEST_CASE("FileCache: KALE-018 lock reduction, coalesced waiters, failure wakeup, eviction, and conditional 304/412") {
+    ScopedTempDir dir;
+
+    SUBCASE("Resident HTTP hit completes while unrelated cold hashing is paused") {
+        const std::string a_data = "RESIDENT_A_DATA";
+        const auto a_path = dir.write_file("a.txt", a_data);
+        const auto b_path = dir.write_file("b.txt", cold_hash_payload);
+
+        kale::FileCacheConfig cfg;
+        cfg.precompress = false;
+        kale::FileCache cache(cfg);
+        kale::StaticFilesConfig files;
+        files.root_dir = dir.str();
+        files.url_prefix = "/files";
+        TestStaticServer srv;
+        srv.server().GET("/files/*filepath", kale::static_files(files, cache));
+        srv.start();
+
+        auto warm = srv.get("/files/a.txt");
+        REQUIRE_EQ(warm.status, 200);
+        auto entry_a = cache.get_resident(a_path);
+        REQUIRE(entry_a);
+        REQUIRE_EQ(warm.header("ETag"), entry_a->etag);
+        REQUIRE_FALSE(cache.get_resident(b_path));
+
+        {
+            std::lock_guard lock(hash_pause.mutex);
+            hash_pause.armed = true;
+            hash_pause.entered = hash_pause.released = hash_pause.expired = false;
+        }
+        auto cold = std::async(std::launch::async, [&] { return srv.get("/files/b.txt"); });
+        bool entered;
+        {
+            std::unique_lock lock(hash_pause.mutex);
+            entered = hash_pause.cv.wait_for(lock, hash_test_deadline, [] { return hash_pause.entered; });
+        }
+        std::future<HttpResponse> hit;
+        if (entered) {
+            hit = std::async(std::launch::async, [&] { return srv.get("/files/a.txt"); });
+        }
+        const bool hit_ready = entered && hit.wait_for(hash_test_deadline) == std::future_status::ready;
+        bool stayed_paused;
+        {
+            std::lock_guard lock(hash_pause.mutex);
+            stayed_paused = hash_pause.entered && !hash_pause.expired;
+            hash_pause.armed = false;
+            hash_pause.released = true;
+        }
+        hash_pause.cv.notify_all();
+
+        const auto cold_response = cold.get();
+        REQUIRE_MESSAGE(entered, "Cold file never reached the hash checkpoint");
+        REQUIRE_MESSAGE(stayed_paused, "Cold hash escaped before the test released it");
+        REQUIRE_MESSAGE(hit_ready, "Resident GET did not complete while cold hashing was paused");
+        const auto resident_response = hit.get();
+        CHECK_EQ(resident_response.state, 0);
+        CHECK_EQ(resident_response.status, 200);
+        CHECK_EQ(resident_response.body, a_data);
+        CHECK_EQ(resident_response.header("ETag"), entry_a->etag);
+        CHECK_EQ(cache.get_resident(a_path).get(), entry_a.get());
+        const auto entry_b = cache.get_resident(b_path);
+        REQUIRE(entry_b);
+        CHECK_EQ(cold_response.status, 200);
+        CHECK_EQ(cold_response.body, cold_hash_payload);
+        CHECK_EQ(cold_response.header("ETag"), entry_b->etag);
+        CHECK_EQ(cache.size(), 2U);
+        CHECK_EQ(cache.resident_bytes(), a_data.size() + cold_hash_payload.size());
+    }
+
+    SUBCASE("Coalesced same-key waiters receive the identical entry and ETag") {
+        std::string payload(8192, 'K');
+        std::string path = dir.write_file("coalesce.txt", payload);
+
+        kale::FileCacheConfig cfg;
+        cfg.precompress = true;
+        cfg.min_compress_size = 512;
+        kale::FileCache cache(cfg);
+
+        constexpr size_t kWaiters = 8;
+        std::vector<int> fds(kWaiters, -1);
+        struct stat st{};
+        for (size_t i = 0; i < kWaiters; ++i) {
+            fds[i] = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            REQUIRE(fds[i] >= 0);
+            if (i == 0) {
+                REQUIRE(::fstat(fds[i], &st) == 0);
+            }
+        }
+
+        std::atomic<size_t> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::shared_ptr<const kale::FileCacheEntry>> results(kWaiters);
+        std::vector<std::thread> threads;
+        threads.reserve(kWaiters);
+
+        for (size_t i = 0; i < kWaiters; ++i) {
+            threads.emplace_back([&, i]() {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                results[i] = coke::sync_wait(cache.get_or_load(
+                    path, fds[i], static_cast<size_t>(st.st_size), st.st_mtim, "text/plain"
+                ));
+            });
+        }
+
+        while (ready.load(std::memory_order_acquire) < kWaiters) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+
+        for (auto &t : threads) {
+            t.join();
+        }
+        for (int fd : fds) {
+            ::close(fd);
+        }
+
+        REQUIRE(results[0] != nullptr);
+        CHECK_FALSE(results[0]->etag.empty());
+        for (size_t i = 1; i < kWaiters; ++i) {
+            REQUIRE(results[i] != nullptr);
+            CHECK_EQ(results[i].get(), results[0].get());
+            CHECK_EQ(results[i]->etag, results[0]->etag);
+        }
+        CHECK_EQ(cache.size(), 1U);
+    }
+
+    SUBCASE("Load failure wakes all waiters with nullptr and leaves cache clean") {
+        std::string valid_payload = "RECOVERED_CONTENT";
+        std::string path = dir.write_file("fail_then_ok.txt", valid_payload);
+
+        kale::FileCache cache;
+        constexpr size_t kWaiters = 4;
+        std::atomic<size_t> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::shared_ptr<const kale::FileCacheEntry>> results(kWaiters);
+        std::vector<std::thread> threads;
+        threads.reserve(kWaiters);
+
+        timespec fake_mtime{12345, 0};
+        for (size_t i = 0; i < kWaiters; ++i) {
+            threads.emplace_back([&, i]() {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                results[i] = coke::sync_wait(cache.get_or_load(
+                    path, -1, 1024, fake_mtime, "text/plain"
+                ));
+            });
+        }
+
+        while (ready.load(std::memory_order_acquire) < kWaiters) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+
+        for (auto &t : threads) {
+            t.join();
+        }
+
+        for (const auto &entry : results) {
+            CHECK_EQ(entry, nullptr);
+        }
+        CHECK_EQ(cache.size(), 0U);
+        CHECK_EQ(cache.resident_bytes(), 0U);
+
+        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        REQUIRE(fd >= 0);
+        struct stat st{};
+        REQUIRE(::fstat(fd, &st) == 0);
+        auto recovered = coke::sync_wait(cache.get_or_load(
+            path, fd, static_cast<size_t>(st.st_size), st.st_mtim, "text/plain"
+        ));
+        ::close(fd);
+        REQUIRE(recovered != nullptr);
+        CHECK_EQ(recovered->content, valid_payload);
+        CHECK_EQ(cache.size(), 1U);
+        CHECK_EQ(cache.resident_bytes(), valid_payload.size());
+    }
+
+    SUBCASE("Byte-budget eviction and conditional 304/412 responses") {
+        std::string p1 = dir.write_file("e1.txt", std::string(16, '1'));
+        std::string p2 = dir.write_file("e2.txt", std::string(16, '2'));
+        std::string p3 = dir.write_file("e3.txt", std::string(40, '3')); // > max_cache_bytes
+
+        kale::FileCacheConfig cfg;
+        cfg.capacity = 10;
+        cfg.max_cache_bytes = 24;
+        kale::FileCache cache(cfg);
+
+        auto load = [&](const std::string &p) {
+            int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+            REQUIRE(fd >= 0);
+            struct stat st{};
+            REQUIRE(::fstat(fd, &st) == 0);
+            auto e = coke::sync_wait(cache.get_or_load(
+                p, fd, static_cast<size_t>(st.st_size), st.st_mtim, "text/plain"
+            ));
+            ::close(fd);
+            return e;
+        };
+
+        auto e1 = load(p1);
+        REQUIRE(e1 != nullptr);
+        CHECK_EQ(cache.resident_bytes(), 16U);
+
+        auto e2 = load(p2);
+        REQUIRE(e2 != nullptr);
+        CHECK_EQ(cache.size(), 1U);
+        CHECK_EQ(cache.resident_bytes(), 16U);
+        CHECK_EQ(cache.get_resident(p1), nullptr);
+        CHECK_EQ(cache.get_resident(p2).get(), e2.get());
+
+        auto e3 = load(p3);
+        REQUIRE(e3 != nullptr);
+        CHECK_EQ(cache.size(), 0U);
+        CHECK_EQ(cache.resident_bytes(), 0U);
+
+        kale::StaticFilesConfig s_cfg;
+        s_cfg.root_dir = dir.str();
+        s_cfg.url_prefix = "/cond";
+        TestStaticServer srv;
+        srv.server().GET("/cond/*filepath", kale::static_files(s_cfg, cache));
+        srv.start();
+
+        auto ok_res = srv.get("/cond/e2.txt");
+        REQUIRE_EQ(ok_res.status, 200);
+        std::string etag = ok_res.header("ETag");
+        REQUIRE_FALSE(etag.empty());
+
+        auto res_304 = srv.get("/cond/e2.txt", {{"If-None-Match", etag}});
+        CHECK_EQ(res_304.status, 304);
+
+        auto res_412 = srv.get("/cond/e2.txt", {{"If-Match", "\"wrong\""}});
+        CHECK_EQ(res_412.status, 412);
+    }
+}
+
+TEST_CASE("StaticFiles: M5 external FileCache options, dual max_file_size gate, zstd, and isolation") {
+    ScopedTempDir dir_a;
+    ScopedTempDir dir_b;
+
+    std::string payload_4k;
+    payload_4k.reserve(4096);
+    const std::string unit = "console.log('kale_m5_zstd_4096_bytes_check');\n"; // 46 bytes
+    while (payload_4k.size() + unit.size() <= 4096) {
+        payload_4k.append(unit);
+    }
+    payload_4k.append(4096 - payload_4k.size(), 'x');
+    REQUIRE_EQ(payload_4k.size(), 4096U);
+
+    dir_a.write_file("bundle.js", payload_4k);
+    std::string payload_b(4096, 'B');
+    dir_b.write_file("bundle.js", payload_b);
+
+    SUBCASE("Internal cache on vs off with 4096 compressible bytes and zstd") {
+        kale::StaticFilesConfig on_cfg;
+        on_cfg.root_dir = dir_a.str();
+        on_cfg.url_prefix = "/on";
+        on_cfg.enable_cache = true;
+        on_cfg.cache_config.precompress = true;
+        on_cfg.cache_config.min_compress_size = 1024;
+
+        kale::StaticFilesConfig off_cfg = on_cfg;
+        off_cfg.url_prefix = "/off";
+        off_cfg.enable_cache = false;
+
+        TestStaticServer srv;
+        srv.server().GET("/on/*filepath", kale::static_files(on_cfg));
+        srv.server().GET("/off/*filepath", kale::static_files(off_cfg));
+        srv.start();
+
+        auto res_on = srv.get("/on/bundle.js", {{"Accept-Encoding", "zstd"}});
+        CHECK_EQ(res_on.status, 200);
+        CHECK_EQ(res_on.header("Content-Encoding"), "zstd");
+        CHECK_EQ(res_on.header("Vary"), "Accept-Encoding");
+        std::string decoded;
+        REQUIRE(kale::Compress::unzstd(res_on.body, decoded));
+        CHECK_EQ(decoded, payload_4k);
+
+        auto res_off = srv.get("/off/bundle.js", {{"Accept-Encoding", "zstd"}});
+        CHECK_EQ(res_off.status, 200);
+        CHECK(res_off.header("Content-Encoding").empty());
+        CHECK(res_off.header("Vary").empty());
+        CHECK(res_off.header("ETag").starts_with("W/\""));
+        CHECK_EQ(res_off.body, payload_4k);
+    }
+
+    SUBCASE("External FileCache owns precompress/variant settings without mutation") {
+        kale::FileCacheConfig ext_zstd_cfg;
+        ext_zstd_cfg.precompress = true;
+        ext_zstd_cfg.min_compress_size = 1024;
+        kale::FileCache ext_zstd(ext_zstd_cfg);
+
+        kale::FileCacheConfig ext_plain_cfg;
+        ext_plain_cfg.precompress = false;
+        kale::FileCache ext_plain(ext_plain_cfg);
+
+        kale::StaticFilesConfig cfg_to_zstd;
+        cfg_to_zstd.root_dir = dir_a.str();
+        cfg_to_zstd.url_prefix = "/ext_zstd";
+        cfg_to_zstd.enable_cache = true;
+        cfg_to_zstd.cache_config.precompress = false;
+
+        kale::StaticFilesConfig cfg_to_plain;
+        cfg_to_plain.root_dir = dir_a.str();
+        cfg_to_plain.url_prefix = "/ext_plain";
+        cfg_to_plain.enable_cache = true;
+        cfg_to_plain.cache_config.precompress = true;
+        cfg_to_plain.cache_config.min_compress_size = 512;
+
+        TestStaticServer srv;
+        srv.server().GET("/ext_zstd/*filepath", kale::static_files(cfg_to_zstd, ext_zstd));
+        srv.server().GET("/ext_plain/*filepath", kale::static_files(cfg_to_plain, ext_plain));
+        srv.start();
+
+        auto res_zstd = srv.get("/ext_zstd/bundle.js", {{"Accept-Encoding", "zstd"}});
+        CHECK_EQ(res_zstd.status, 200);
+        CHECK_EQ(res_zstd.header("Content-Encoding"), "zstd");
+        std::string decoded;
+        REQUIRE(kale::Compress::unzstd(res_zstd.body, decoded));
+        CHECK_EQ(decoded, payload_4k);
+
+        auto res_plain = srv.get("/ext_plain/bundle.js", {{"Accept-Encoding", "zstd"}});
+        CHECK_EQ(res_plain.status, 200);
+        CHECK(res_plain.header("Content-Encoding").empty());
+        CHECK_EQ(res_plain.body, payload_4k);
+    }
+
+    SUBCASE("Dual max_file_size gate in both directions and disabled cache") {
+        kale::FileCacheConfig large_ext_cfg;
+        large_ext_cfg.max_file_size = 8192;
+        large_ext_cfg.precompress = true;
+        large_ext_cfg.min_compress_size = 1024;
+        auto large_ext = std::make_shared<kale::FileCache>(large_ext_cfg);
+
+        kale::StaticFilesConfig small_static_cfg;
+        small_static_cfg.root_dir = dir_a.str();
+        small_static_cfg.url_prefix = "/gate_static";
+        small_static_cfg.enable_cache = true;
+        small_static_cfg.cache_config.max_file_size = 2048;
+
+        kale::FileCacheConfig small_ext_cfg;
+        small_ext_cfg.max_file_size = 2048;
+        small_ext_cfg.precompress = true;
+        small_ext_cfg.min_compress_size = 1024;
+        kale::FileCache small_ext(small_ext_cfg);
+
+        kale::StaticFilesConfig large_static_cfg;
+        large_static_cfg.root_dir = dir_a.str();
+        large_static_cfg.url_prefix = "/gate_ext";
+        large_static_cfg.enable_cache = true;
+        large_static_cfg.cache_config.max_file_size = 8192;
+
+        kale::StaticFilesConfig disabled_cfg;
+        disabled_cfg.root_dir = dir_a.str();
+        disabled_cfg.url_prefix = "/disabled_ext";
+        disabled_cfg.enable_cache = false;
+        disabled_cfg.cache_config.max_file_size = 8192;
+
+        kale::StaticFilesConfig null_ptr_cfg;
+        null_ptr_cfg.root_dir = dir_a.str();
+        null_ptr_cfg.url_prefix = "/null_ext";
+        null_ptr_cfg.enable_cache = true;
+
+        kale::StaticFilesConfig allow_cfg = large_static_cfg;
+        allow_cfg.url_prefix = "/allow";
+
+        TestStaticServer srv;
+        srv.server().GET("/gate_static/*filepath", kale::static_files(small_static_cfg, large_ext));
+        srv.server().GET("/gate_ext/*filepath", kale::static_files(large_static_cfg, small_ext));
+        srv.server().GET("/disabled_ext/*filepath", kale::static_files(disabled_cfg, *large_ext));
+        srv.server().GET("/null_ext/*filepath", kale::static_files(null_ptr_cfg, std::shared_ptr<kale::FileCache>{}));
+        srv.server().GET("/allow/*filepath", kale::static_files(allow_cfg, large_ext));
+        srv.start();
+
+        auto r1 = srv.get("/gate_static/bundle.js", {{"Accept-Encoding", "zstd"}});
+        CHECK_EQ(r1.status, 200);
+        CHECK(r1.header("Content-Encoding").empty());
+        CHECK(r1.header("ETag").starts_with("W/\""));
+        CHECK_EQ(large_ext->size(), 0U);
+
+        auto r2 = srv.get("/gate_ext/bundle.js", {{"Accept-Encoding", "zstd"}});
+        CHECK_EQ(r2.status, 200);
+        CHECK(r2.header("Content-Encoding").empty());
+        CHECK(r2.header("ETag").starts_with("W/\""));
+        CHECK_EQ(small_ext.size(), 0U);
+
+        auto r3 = srv.get("/disabled_ext/bundle.js", {{"Accept-Encoding", "zstd"}});
+        CHECK_EQ(r3.status, 200);
+        CHECK(r3.header("Content-Encoding").empty());
+        CHECK(r3.header("ETag").starts_with("W/\""));
+        CHECK_EQ(large_ext->size(), 0U);
+
+        auto r4 = srv.get("/null_ext/bundle.js", {{"Accept-Encoding", "zstd"}});
+        CHECK_EQ(r4.status, 200);
+        CHECK(r4.header("Content-Encoding").empty());
+        CHECK(r4.header("ETag").starts_with("W/\""));
+
+        auto r5 = srv.get("/allow/bundle.js", {{"Accept-Encoding", "zstd"}});
+        CHECK_EQ(r5.status, 200);
+        CHECK_EQ(r5.header("Content-Encoding"), "zstd");
+        CHECK_EQ(large_ext->size(), 1U);
+    }
+
+    SUBCASE("Shared external FileCache isolates roots and respects per-handler settings") {
+        kale::FileCacheConfig shared_cfg;
+        shared_cfg.precompress = true;
+        shared_cfg.min_compress_size = 1024;
+        shared_cfg.max_file_size = 8192;
+        kale::FileCache shared_cache(shared_cfg);
+
+        kale::StaticFilesConfig cfg_a;
+        cfg_a.root_dir = dir_a.str();
+        cfg_a.url_prefix = "/a";
+        cfg_a.enable_cache = true;
+        cfg_a.cache_config.max_file_size = 8192;
+
+        kale::StaticFilesConfig cfg_b;
+        cfg_b.root_dir = dir_b.str();
+        cfg_b.url_prefix = "/b";
+        cfg_b.enable_cache = true;
+        cfg_b.cache_config.max_file_size = 2048;
+
+        TestStaticServer srv;
+        srv.server().GET("/a/*filepath", kale::static_files(cfg_a, shared_cache));
+        srv.server().GET("/b/*filepath", kale::static_files(cfg_b, shared_cache));
+        srv.start();
+
+        auto ra = srv.get("/a/bundle.js", {{"Accept-Encoding", "zstd"}});
+        CHECK_EQ(ra.status, 200);
+        CHECK_EQ(ra.header("Content-Encoding"), "zstd");
+        std::string decoded_a;
+        REQUIRE(kale::Compress::unzstd(ra.body, decoded_a));
+        CHECK_EQ(decoded_a, payload_4k);
+        CHECK_EQ(shared_cache.size(), 1U);
+
+        auto rb = srv.get("/b/bundle.js", {{"Accept-Encoding", "zstd"}});
+        CHECK_EQ(rb.status, 200);
+        CHECK(rb.header("Content-Encoding").empty());
+        CHECK(rb.header("ETag").starts_with("W/\""));
+        CHECK_EQ(rb.body, payload_b);
+        CHECK_EQ(shared_cache.size(), 1U);
+    }
+}
+
+TEST_CASE("FileCache: static_files and serve_cached_file merge equivalent path spellings") {
+    ScopedTempDir tmp;
+    ScopedTempDir other_tmp;
+
+    const std::string html = "<!doctype html><html><body>Aliased UI Index</body></html>";
+    const std::string other_html = "<!doctype html><html><body>Unrelated UI Index</body></html>";
+    tmp.write_file("site/ui/index.html", html);
+    other_tmp.write_file("site/ui/index.html", other_html);
+
+    kale::FileCacheConfig cache_cfg;
+    cache_cfg.check_mtime = false;
+    kale::FileCache cache(cache_cfg);
+
+    const std::string site = (tmp.path() / "site").string();
+    const std::string site_dot = tmp.str() + "/./site";
+    const std::string site_slash = tmp.str() + "//site";
+    const std::string html_path = (tmp.path() / "site/ui/index.html").string();
+    const std::string html_path_dot = tmp.str() + "/./site/ui/index.html";
+    const std::string html_path_slash = tmp.str() + "//site/ui/index.html";
+    const std::string other_root = (other_tmp.path() / "site").string();
+    const std::string other_html_path = (other_tmp.path() / "site/ui/index.html").string();
+
+    auto static_cfg = [](std::string root, std::string prefix) {
+        kale::StaticFilesConfig cfg;
+        cfg.root_dir = std::move(root);
+        cfg.url_prefix = std::move(prefix);
+        cfg.enable_cache = true;
+        return cfg;
+    };
+
+    TestStaticServer srv;
+    srv.server().GET("/plain/*filepath", kale::static_files(static_cfg(site, "/plain"), cache));
+    srv.server().GET("/dot/*filepath", kale::static_files(static_cfg(site_dot, "/dot"), cache));
+    srv.server().GET("/slash/*filepath", kale::static_files(static_cfg(site_slash, "/slash"), cache));
+    srv.server().GET("/other/*filepath", kale::static_files(static_cfg(other_root, "/other"), cache));
+    srv.server().GET("/served_plain", [html_path, &cache](kale::Context &ctx) -> coke::Task<void> {
+        co_await kale::serve_cached_file(ctx, html_path, cache);
+    });
+    srv.server().GET("/served_dot", [html_path_dot, &cache](kale::Context &ctx) -> coke::Task<void> {
+        co_await kale::serve_cached_file(ctx, html_path_dot, cache);
+    });
+    srv.server().GET("/served_slash", [html_path_slash, &cache](kale::Context &ctx) -> coke::Task<void> {
+        co_await kale::serve_cached_file(ctx, html_path_slash, cache);
+    });
+    srv.start();
+
+    auto res_plain = srv.get("/plain/ui/index.html");
+    REQUIRE_EQ(res_plain.status, 200);
+    CHECK_EQ(res_plain.body, html);
+    const std::string etag = res_plain.header("ETag");
+    REQUIRE_FALSE(etag.empty());
+    auto entry = cache.get_resident(html_path);
+    REQUIRE_NE(entry, nullptr);
+    const auto *stable_entry = entry.get();
+    CHECK_EQ(cache.size(), 1U);
+    CHECK_EQ(cache.resident_bytes(), html.size());
+
+    struct AliasRoute {
+        const char *route;
+        const std::string *cache_key;
+    };
+    const AliasRoute aliases[] = {
+        {"/dot/ui/index.html", &html_path_dot},
+        {"/slash/ui/index.html", &html_path_slash},
+        {"/served_plain", &html_path},
+        {"/served_dot", &html_path_dot},
+        {"/served_slash", &html_path_slash},
+    };
+    for (const auto &alias : aliases) {
+        auto res = srv.get(alias.route);
+        CHECK_EQ(res.status, 200);
+        CHECK_EQ(res.body, html);
+        CHECK_EQ(res.header("ETag"), etag);
+        CHECK_EQ(cache.get_resident(*alias.cache_key).get(), stable_entry);
+    }
+
+    CHECK_EQ(cache.size(), 1U);
+    CHECK_EQ(cache.resident_bytes(), html.size());
+    CHECK_EQ(cache.get_resident(html_path).get(), stable_entry);
+    CHECK_EQ(cache.get_resident(html_path_dot).get(), stable_entry);
+    CHECK_EQ(cache.get_resident(html_path_slash).get(), stable_entry);
+
+    auto res_other = srv.get("/other/ui/index.html");
+    CHECK_EQ(res_other.status, 200);
+    CHECK_EQ(res_other.body, other_html);
+    CHECK_EQ(cache.size(), 2U);
+    CHECK_EQ(cache.resident_bytes(), html.size() + other_html.size());
+    auto other_entry = cache.get_resident(other_html_path);
+    REQUIRE_NE(other_entry, nullptr);
+    CHECK_NE(other_entry.get(), stable_entry);
+
+    auto res_repeat = srv.get("/served_slash");
+    CHECK_EQ(res_repeat.status, 200);
+    CHECK_EQ(res_repeat.body, html);
+    CHECK_EQ(cache.size(), 2U);
+    CHECK_EQ(cache.resident_bytes(), html.size() + other_html.size());
+    CHECK_EQ(cache.get_resident(html_path).get(), stable_entry);
+}
+
+TEST_CASE("FileCache: key_for canonicalizes separators and standalone dots only") {
+    const std::string canonical = kale::FileCache::key_for("ui/index.html");
+    CHECK_EQ(canonical, "ui/index.html");
+    CHECK_EQ(kale::FileCache::key_for("./ui/index.html"), canonical);
+    CHECK_EQ(kale::FileCache::key_for("ui//index.html"), canonical);
+    CHECK_EQ(kale::FileCache::key_for(".//ui//./index.html"), canonical);
+    CHECK_EQ(kale::FileCache::key_for("/srv/site//ui/./index.html"), "/srv/site/ui/index.html");
+
+    CHECK_NE(kale::FileCache::key_for("/ui/index.html"), canonical);
+    CHECK_NE(kale::FileCache::key_for("/ui"), kale::FileCache::key_for("ui"));
+
+    CHECK_EQ(kale::FileCache::key_for("ui/../index.html"), "ui/../index.html");
+    CHECK_NE(kale::FileCache::key_for("ui/../index.html"), kale::FileCache::key_for("index.html"));
+    CHECK_EQ(kale::FileCache::key_for("ui/./../index.html"), "ui/../index.html");
+
+    CHECK_EQ(kale::FileCache::key_for("ui/.hidden"), "ui/.hidden");
+    CHECK_EQ(kale::FileCache::key_for("./ui/.env"), "ui/.env");
+    CHECK_NE(kale::FileCache::key_for("ui/.hidden"), kale::FileCache::key_for("ui/hidden"));
+}
+
 } // TEST_SUITE("static_cache")

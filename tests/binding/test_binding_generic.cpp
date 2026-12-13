@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1747,6 +1748,532 @@ TEST_CASE("PatchField<T>: tri-state value semantics, binding, constraints, and s
     SUBCASE("nlohmann::json") {
         run_test.template operator()<nlohmann::json>();
     }
+}
+
+} // TEST_SUITE("generic_binding")
+
+namespace {
+
+struct ScalarOnlyDoc {
+    std::string name;
+    int count{0};
+    bool enabled{false};
+};
+
+struct ScalarOnlyDTO {
+    std::string name;
+    int count{0};
+    bool enabled{false};
+
+    KALE_BIND(
+        KALE_FIELD(name),
+        KALE_FIELD(count),
+        KALE_FIELD(enabled)
+    )
+};
+
+struct MapPayloadDTO {
+    std::map<std::string, int> scores;
+    std::unordered_map<std::string, GenericItemDTO> items;
+    std::map<std::string, std::vector<int>> groups;
+    std::optional<std::unordered_map<std::string, std::string>> labels;
+
+    KALE_BIND(
+        KALE_FIELD(scores),
+        KALE_FIELD(items),
+        KALE_FIELD(groups),
+        KALE_FIELD(labels)
+    )
+};
+
+struct DuplicateYieldingDoc {
+    std::vector<std::pair<std::string, int>> entries;
+};
+
+template <typename Count>
+struct CountDTO {
+    Count count{};
+    KALE_BIND(KALE_FIELD(count))
+};
+
+template <typename Map>
+struct ScoresDTO {
+    Map scores;
+    KALE_BIND(KALE_FIELD(scores))
+};
+
+} // namespace
+
+namespace kale {
+
+template <>
+struct JsonReader<ScalarOnlyDoc> {
+    struct Handle {
+        enum class Kind { Root, String, Int, Bool };
+        Kind kind{Kind::Root};
+        const ScalarOnlyDoc *doc{nullptr};
+        std::string str_val;
+        int int_val{0};
+        bool bool_val{false};
+    };
+
+    static JsonReader parse_for_binding(std::string_view) {
+        return JsonReader{};
+    }
+
+    Handle root() const noexcept { return Handle{Handle::Kind::Root, &doc, {}, 0, false}; }
+    bool is_object(const Handle &h) const noexcept { return h.kind == Handle::Kind::Root && h.doc != nullptr; }
+    bool is_array(const Handle &) const noexcept { return false; }
+    bool is_null(const Handle &) const noexcept { return false; }
+    bool is_bool(const Handle &h) const noexcept { return h.kind == Handle::Kind::Bool; }
+    bool is_string(const Handle &h) const noexcept { return h.kind == Handle::Kind::String; }
+    bool is_number(const Handle &h) const noexcept { return h.kind == Handle::Kind::Int; }
+
+    bool get_bool(const Handle &h) const noexcept { return h.bool_val; }
+    std::string get_string(const Handle &h) const { return h.str_val; }
+    JsonNumber get_number(const Handle &h) const noexcept {
+        return JsonNumber::from_int64(h.int_val);
+    }
+
+    bool has_member(const Handle &h, std::string_view key) const noexcept {
+        return is_object(h) && (key == "name" || key == "count" || key == "enabled");
+    }
+
+    std::optional<Handle> get_member(const Handle &h, std::string_view key) const {
+        if (!is_object(h)) {
+            return std::nullopt;
+        }
+        if (key == "name") {
+            return Handle{Handle::Kind::String, nullptr, h.doc->name, 0, false};
+        }
+        if (key == "count") {
+            return Handle{Handle::Kind::Int, nullptr, {}, h.doc->count, false};
+        }
+        if (key == "enabled") {
+            return Handle{Handle::Kind::Bool, nullptr, {}, 0, h.doc->enabled};
+        }
+        return std::nullopt;
+    }
+
+    size_t array_size(const Handle &) const noexcept { return 0; }
+    Handle array_at(const Handle &, size_t) const noexcept { return Handle{}; }
+    ScalarOnlyDoc to_json(const Handle &h) const { return h.doc ? *h.doc : ScalarOnlyDoc{}; }
+
+    ScalarOnlyDoc doc{};
+};
+
+template <>
+struct JsonReader<DuplicateYieldingDoc> {
+    struct Handle {
+        const DuplicateYieldingDoc *doc{nullptr};
+        std::optional<int> scalar;
+        bool is_root{false};
+    };
+
+    static JsonReader parse_for_binding(std::string_view) { return JsonReader{}; }
+    Handle root() const noexcept { return Handle{&doc, std::nullopt, true}; }
+    bool is_object(const Handle &h) const noexcept { return h.is_root && h.doc != nullptr; }
+    bool is_array(const Handle &) const noexcept { return false; }
+    bool is_null(const Handle &) const noexcept { return false; }
+    bool is_bool(const Handle &) const noexcept { return false; }
+    bool is_string(const Handle &) const noexcept { return false; }
+    bool is_number(const Handle &h) const noexcept { return h.scalar.has_value(); }
+    bool get_bool(const Handle &) const noexcept { return false; }
+    std::string get_string(const Handle &) const { return {}; }
+    JsonNumber get_number(const Handle &h) const noexcept {
+        return JsonNumber::from_int64(h.scalar.value_or(0));
+    }
+    bool has_member(const Handle &h, std::string_view key) const noexcept {
+        return is_object(h) && key == "scores";
+    }
+    std::optional<Handle> get_member(const Handle &h, std::string_view key) const {
+        if (is_object(h) && key == "scores") {
+            return Handle{h.doc, std::nullopt, true};
+        }
+        return std::nullopt;
+    }
+    size_t array_size(const Handle &) const noexcept { return 0; }
+    Handle array_at(const Handle &, size_t) const noexcept { return Handle{}; }
+    DuplicateYieldingDoc to_json(const Handle &) const { return {}; }
+
+    template <typename Callback>
+    void for_each_member(const Handle &h, Callback &&cb) const {
+        if (!is_object(h)) {
+            return;
+        }
+        for (const auto &entry : h.doc->entries) {
+            cb(entry.first, Handle{nullptr, entry.second, false});
+        }
+    }
+
+    DuplicateYieldingDoc doc{};
+};
+
+} // namespace kale
+
+TEST_SUITE("generic_binding") {
+
+TEST_CASE("M4a: bind_json_object synchronous DOM binding and error parity") {
+    auto run_test = []<typename J>() {
+        const std::string valid_json = R"({
+            "name": "Alex Mercer",
+            "age": 32,
+            "count": 500,
+            "large_id": 9007199254740991,
+            "large_counter": 9007199254740991,
+            "score": 98.75,
+            "active": true,
+            "note": "senior engineer",
+            "extra_code": 404,
+            "item": {
+                "title": "Hardware Token",
+                "code": 1001
+            },
+            "tags": ["core", "networking"],
+            "numbers": [10, 20],
+            "items": [
+                {"title": "Alpha", "code": 1}
+            ]
+        })";
+
+        GenericMasterDTO dto;
+        {
+            J parsed = J::parse(valid_json);
+            dto = kale::bind_json_object<GenericMasterDTO>(parsed);
+        }
+
+        CHECK_EQ(dto.name, "Alex Mercer");
+        CHECK_EQ(dto.age, 32);
+        CHECK_EQ(dto.item.title, "Hardware Token");
+        CHECK_EQ(dto.item.code, 1001);
+        REQUIRE_EQ(dto.tags.size(), 2u);
+        CHECK_EQ(dto.tags[0], "core");
+        CHECK_EQ(dto.tags[1], "networking");
+        REQUIRE_EQ(dto.items.size(), 1u);
+        CHECK_EQ(dto.items[0].title, "Alpha");
+        CHECK_EQ(dto.items[0].code, 1);
+
+        auto check_error_parity = [](const std::string &payload) {
+            std::string text_field, text_expected, text_reason;
+            try {
+                (void)kale::bind_json<GenericMasterDTO, J>(payload);
+                FAIL("Expected JsonBindError from bind_json");
+            } catch (const kale::JsonBindError &e) {
+                text_field = e.field();
+                text_expected = e.expected();
+                text_reason = e.reason();
+            }
+
+            std::string dom_field, dom_expected, dom_reason;
+            try {
+                J dom = J::parse(payload);
+                (void)kale::bind_json_object<GenericMasterDTO>(dom);
+                FAIL("Expected JsonBindError from bind_json_object");
+            } catch (const kale::JsonBindError &e) {
+                dom_field = e.field();
+                dom_expected = e.expected();
+                dom_reason = e.reason();
+            }
+
+            CHECK_EQ(dom_field, text_field);
+            CHECK_EQ(dom_expected, text_expected);
+            CHECK_EQ(dom_reason, text_reason);
+        };
+
+        check_error_parity("3");
+        check_error_parity("[1, 2, 3]");
+        check_error_parity(R"({
+            "name": "Alice",
+            "age": 30,
+            "count": 1,
+            "large_id": 2,
+            "large_counter": 3,
+            "score": 1.5,
+            "active": true,
+            "item": {"title": "T", "code": "not_int"},
+            "tags": [],
+            "numbers": [],
+            "items": []
+        })");
+
+        struct OptionalOnlyDTO {
+            std::optional<std::string> note;
+            KALE_BIND(KALE_FIELD(note))
+        };
+        J empty_obj = J::parse("{}");
+        auto opt_dto = kale::bind_json_object<OptionalOnlyDTO>(empty_obj);
+        CHECK_FALSE(opt_dto.note.has_value());
+        CHECK_THROWS_AS((kale::bind_json_object<SimpleAccountDTO>(empty_obj)), kale::JsonBindError);
+
+        J scalar_three = J::parse("3");
+        try {
+            (void)kale::bind_json_object<SimpleAccountDTO>(scalar_three);
+            FAIL("Expected JsonBindError for scalar 3");
+        } catch (const kale::JsonBindError &e) {
+            CHECK_EQ(e.field(), "_root");
+            CHECK_EQ(e.expected(), "object");
+        }
+    };
+
+    SUBCASE("kale::Json") {
+        run_test.template operator()<kale::Json>();
+    }
+    SUBCASE("nlohmann::json") {
+        run_test.template operator()<nlohmann::json>();
+    }
+}
+
+TEST_CASE("M4b: std::map and std::unordered_map input binding with bind_json and bind_json_object") {
+    auto run_test = []<typename J>() {
+        const std::string payload = R"({
+            "scores": {
+                "alice": 100,
+                "bob.smith": 95,
+                "team[0]": 88
+            },
+            "items": {
+                "primary": {"title": "KeyA", "code": 11},
+                "secondary.item": {"title": "KeyB", "code": 22}
+            },
+            "groups": {
+                "g1": [1, 2, 3],
+                "g.2": []
+            },
+            "labels": {
+                "env": "prod",
+                "tier": "core"
+            }
+        })";
+
+        MapPayloadDTO from_text = kale::bind_json<MapPayloadDTO, J>(payload);
+        MapPayloadDTO from_dom;
+        {
+            J dom = J::parse(payload);
+            from_dom = kale::bind_json_object<MapPayloadDTO>(dom);
+        }
+
+        for (const auto &dto : {from_text, from_dom}) {
+            REQUIRE_EQ(dto.scores.size(), 3u);
+            CHECK_EQ(dto.scores.at("alice"), 100);
+            CHECK_EQ(dto.scores.at("bob.smith"), 95);
+            CHECK_EQ(dto.scores.at("team[0]"), 88);
+
+            REQUIRE_EQ(dto.items.size(), 2u);
+            CHECK_EQ(dto.items.at("primary").title, "KeyA");
+            CHECK_EQ(dto.items.at("primary").code, 11);
+            CHECK_EQ(dto.items.at("secondary.item").title, "KeyB");
+            CHECK_EQ(dto.items.at("secondary.item").code, 22);
+
+            REQUIRE_EQ(dto.groups.size(), 2u);
+            CHECK_EQ(dto.groups.at("g1"), (std::vector<int>{1, 2, 3}));
+            CHECK(dto.groups.at("g.2").empty());
+
+            REQUIRE(dto.labels.has_value());
+            CHECK_EQ(dto.labels->at("env"), "prod");
+            CHECK_EQ(dto.labels->at("tier"), "core");
+        }
+
+        const std::string empty_maps_json = R"({
+            "scores": {},
+            "items": {},
+            "groups": {}
+        })";
+        auto empty_dto = kale::bind_json_object<MapPayloadDTO>(J::parse(empty_maps_json));
+        CHECK(empty_dto.scores.empty());
+        CHECK(empty_dto.items.empty());
+        CHECK(empty_dto.groups.empty());
+        CHECK_FALSE(empty_dto.labels.has_value());
+
+        const std::string array_for_map = R"({
+            "scores": [1, 2, 3],
+            "items": {},
+            "groups": {}
+        })";
+        try {
+            (void)kale::bind_json_object<MapPayloadDTO>(J::parse(array_for_map));
+            FAIL("Expected JsonBindError for array passed to map field");
+        } catch (const kale::JsonBindError &e) {
+            CHECK_EQ(e.field(), "scores");
+            CHECK_EQ(e.expected(), "object");
+        }
+
+        const std::string bad_scalar_map = R"({
+            "scores": {"a.b": "not_an_int"},
+            "items": {},
+            "groups": {}
+        })";
+        try {
+            (void)kale::bind_json_object<MapPayloadDTO>(J::parse(bad_scalar_map));
+            FAIL("Expected JsonBindError for invalid mapped scalar");
+        } catch (const kale::JsonBindError &e) {
+            CHECK_EQ(e.field(), R"(scores["a.b"])");
+            CHECK_EQ(e.expected(), "integer");
+        }
+
+        const std::string bad_nested_map = R"({
+            "scores": {},
+            "items": {"k\"1": {"title": "ok", "code": "bad"}},
+            "groups": {}
+        })";
+        try {
+            (void)kale::bind_json_object<MapPayloadDTO>(J::parse(bad_nested_map));
+            FAIL("Expected JsonBindError for invalid nested DTO in map");
+        } catch (const kale::JsonBindError &e) {
+            CHECK_EQ(e.field(), R"(items["k\"1"].code)");
+            CHECK_EQ(e.expected(), "integer");
+        }
+
+        const std::string bad_vec_map = R"({
+            "scores": {},
+            "items": {},
+            "groups": {"team.a": [1, "bad"]}
+        })";
+        try {
+            (void)kale::bind_json_object<MapPayloadDTO>(J::parse(bad_vec_map));
+            FAIL("Expected JsonBindError for invalid vector element in map");
+        } catch (const kale::JsonBindError &e) {
+            CHECK_EQ(e.field(), R"(groups["team.a"][1])");
+            CHECK_EQ(e.expected(), "integer");
+        }
+    };
+
+    SUBCASE("kale::Json") {
+        run_test.template operator()<kale::Json>();
+    }
+    SUBCASE("nlohmann::json") {
+        run_test.template operator()<nlohmann::json>();
+    }
+}
+
+TEST_CASE("M4a: parsed and textual counts preserve exact typed values and errors") {
+    auto check_value = []<typename J, typename Count>(std::string_view payload, Count expected) {
+        CAPTURE(payload);
+        const auto text = kale::bind_json<CountDTO<Count>, J>(payload);
+        const auto dom = kale::bind_json_object<CountDTO<Count>>(J::parse(payload));
+        CHECK_EQ(text.count, expected);
+        CHECK_EQ(dom.count, expected);
+    };
+    auto check_common = [&]<typename J>() {
+        check_value.template operator()<J>(R"({"count":3})", 3);
+        check_value.template operator()<J>(R"({"count":-9007199254740991})", std::int64_t{-9007199254740991LL});
+        check_value.template operator()<J>(R"({"count":9007199254740991})", std::uint64_t{9007199254740991ULL});
+
+        auto check_invalid = [](std::string_view payload, std::string_view field,
+                                std::string_view expected, std::string_view reason) {
+            CAPTURE(payload);
+            const auto check_error = [&](auto bind) {
+                try {
+                    (void)bind();
+                    FAIL("Expected JsonBindError for invalid count or root");
+                } catch (const kale::JsonBindError &e) {
+                    CHECK_EQ(e.field(), field);
+                    CHECK_EQ(e.expected(), expected);
+                    CHECK_EQ(e.reason(), reason);
+                }
+            };
+            const J object = J::parse(payload);
+            check_error([&] { return kale::bind_json<CountDTO<int>, J>(payload); });
+            check_error([&] { return kale::bind_json_object<CountDTO<int>>(object); });
+        };
+        check_invalid("3", "_root", "object", "root JSON value must be an object");
+        check_invalid(R"({"count":"bad"})", "count", "integer", "value is not a number");
+        check_invalid(R"({"count":1.5})", "count", "integer",
+                      "floating point or non-finite value not allowed for integer");
+    };
+    SUBCASE("kale::Json") {
+        check_common.template operator()<kale::Json>();
+    }
+    SUBCASE("nlohmann::json") {
+        check_common.template operator()<nlohmann::json>();
+        check_value.template operator()<nlohmann::json>(R"({"count":-9223372036854775808})",
+                                                        std::numeric_limits<std::int64_t>::min());
+        check_value.template operator()<nlohmann::json>(R"({"count":18446744073709551615})",
+                                                        std::numeric_limits<std::uint64_t>::max());
+    }
+}
+
+TEST_CASE("M4b: ordered and unordered scores share map validation") {
+    auto check = []<typename Map>() {
+        using DTO = ScoresDTO<Map>;
+        auto check_error = [](auto bind, std::string_view field, std::string_view expected,
+                              std::string_view reason) {
+            try {
+                (void)bind();
+                FAIL("Expected JsonBindError for scores map");
+            } catch (const kale::JsonBindError &e) {
+                CHECK_EQ(e.field(), field);
+                CHECK_EQ(e.expected(), expected);
+                CHECK_EQ(e.reason(), reason);
+            }
+        };
+        auto check_reader = [&]<typename J>() {
+            auto check_value = [](std::string_view payload, const Map &expected) {
+                CAPTURE(payload);
+                const auto text = kale::bind_json<DTO, J>(payload);
+                const auto dom = kale::bind_json_object<DTO>(J::parse(payload));
+                CHECK(text.scores == expected);
+                CHECK(dom.scores == expected);
+            };
+            check_value(R"({"scores":{"image":12,"text":4}})", {{"image", 12}, {"text", 4}});
+            check_value(R"({"scores":{}})", {});
+
+            auto check_invalid = [&](std::string_view payload, std::string_view field,
+                                     std::string_view expected, std::string_view reason) {
+                CAPTURE(payload);
+                const J object = J::parse(payload);
+                check_error([&] { return kale::bind_json<DTO, J>(payload); }, field, expected, reason);
+                check_error([&] { return kale::bind_json_object<DTO>(object); }, field, expected, reason);
+            };
+            check_invalid(R"({"scores":[]})", "scores", "object", "value is not an object");
+            check_invalid(R"({"scores":{"image":"bad"}})", R"(scores["image"])", "integer", "value is not a number");
+            check_invalid(R"({"scores":{"a.b":"bad"}})", R"(scores["a.b"])", "integer", "value is not a number");
+        };
+        check_reader.template operator()<kale::Json>();
+        check_reader.template operator()<nlohmann::json>();
+
+        // Exercise map insertion directly: a custom reader can yield repeated members.
+        const DuplicateYieldingDoc dup_doc{{{"a.b", 1}, {"a.b", 2}}};
+        check_error([&] { return kale::bind_json_object<DTO>(dup_doc); },
+                    R"(scores["a.b"])", "unique key", "duplicate object key in JSON");
+
+        // Native kale::Json retains duplicates in its DOM; nlohmann::json collapses them.
+        constexpr std::string_view duplicate = R"({"scores":{"x":1,"x":2}})";
+        const auto dom = kale::Json::parse(duplicate);
+        check_error([&] { return kale::bind_json<DTO>(duplicate); },
+                    "scores.x", "unique key", "duplicate object key in JSON");
+        check_error([&] { return kale::bind_json_object<DTO>(dom); },
+                    "scores.x", "unique key", "duplicate object key in JSON");
+    };
+    SUBCASE("std::map") {
+        check.template operator()<std::map<std::string, int>>();
+    }
+    SUBCASE("std::unordered_map") {
+        check.template operator()<std::unordered_map<std::string, int>>();
+    }
+}
+
+TEST_CASE("M4: Scalar-only custom JsonReader and existing bind_json overloads remain unaffected") {
+    ScalarOnlyDoc doc{"scalar_user", 42, true};
+    auto dto = kale::bind_json_object<ScalarOnlyDTO>(doc);
+    CHECK_EQ(dto.name, "scalar_user");
+    CHECK_EQ(dto.count, 42);
+    CHECK(dto.enabled);
+
+    auto lit_dto = kale::bind_json<SimpleAccountDTO>(R"({"username":"lit","age":19})");
+    CHECK_EQ(lit_dto.username, "lit");
+    CHECK_EQ(lit_dto.age, 19);
+
+    GenericServerFixture fixture;
+    fixture->POST("/api/m4/context_check", [](kale::Context &ctx) {
+        auto acc = kale::bind_json<SimpleAccountDTO>(ctx);
+        ctx.json(kale::Json::Object{{"username", acc.username}, {"age", acc.age}});
+    });
+    auto res = fixture.post("/api/m4/context_check", R"({"username":"ctx_user","age":27})",
+                            {{"Content-Type", "application/json"}});
+    CHECK_EQ(res.status, 200);
+    auto res_json = kale::Json::parse(res.body);
+    CHECK_EQ(res_json["username"].get<std::string>(), "ctx_user");
+    CHECK_EQ(res_json["age"].get<int>(), 27);
 }
 
 } // TEST_SUITE("generic_binding")

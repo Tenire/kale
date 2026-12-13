@@ -5,6 +5,7 @@
 #include <ctime>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "coke/task.h"
 
@@ -47,12 +48,13 @@ public:
     FileCache(FileCache &&) noexcept;
     FileCache &operator=(FileCache &&) noexcept;
 
+    /// Collapse repeated / and standalone . in cache keys without resolving .. or symlinks.
+    /// Both load and lookup use this spelling; relative and absolute keys stay distinct.
+    static std::string key_for(std::string_view path);
+
     std::shared_ptr<const FileCacheEntry> get_resident(const std::string &path_key) const;
 
-    /**
-     * @brief Reuses a cached entry or loads it from open_fd.
-     * Keep open_fd open until completion. Returns nullptr if the file cannot be loaded.
-     */
+    /// Keep open_fd open until completion. A failed load returns nullptr.
     coke::Task<std::shared_ptr<const FileCacheEntry>> get_or_load(
         std::string path_key,
         int open_fd,

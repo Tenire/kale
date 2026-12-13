@@ -5,9 +5,11 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -16,6 +18,17 @@
 #include "kale/core/http_error.h"
 
 namespace kale {
+
+#ifdef KALE_TEST_PROMETHEUS
+namespace {
+thread_local void (*test_prometheus_checkpoint)(std::string_view route) = nullptr;
+}
+
+void set_prometheus_test_checkpoint(void (*checkpoint)(std::string_view route)) noexcept {
+    test_prometheus_checkpoint = checkpoint;
+}
+#endif
+
 namespace {
 struct PrometheusExporterMarker {};
 
@@ -56,24 +69,30 @@ void record(PrometheusRegistry &registry, const Context &ctx,
 
 class PrometheusRegistry::Impl {
 public:
+    struct SeriesNode {
+        std::string method;
+        std::string route;
+        int status{200};
+        mutable std::mutex mutex;
+        std::uint64_t count{0};
+        double sum{0};
+
+        SeriesNode(std::string m, std::string r, int s)
+            : method(std::move(m)), route(std::move(r)), status(s) {}
+    };
+
     explicit Impl(std::size_t capacity) : max_series(capacity) {
-        if (capacity == 0 || capacity > samples.max_size())
+        if (capacity == 0 || capacity > index.max_size() || capacity > nodes.max_size())
             throw std::invalid_argument("PrometheusRegistry requires positive bounded capacity");
     }
-    using Key = std::tuple<std::string, std::string, int>;
+
     using KeyView = std::tuple<std::string_view, std::string_view, int>;
-    struct Less {
-        using is_transparent = void;
-        template <class A, class B> bool operator()(const A &a, const B &b) const {
-            return KeyView(std::get<0>(a), std::get<1>(a), std::get<2>(a)) <
-                   KeyView(std::get<0>(b), std::get<1>(b), std::get<2>(b));
-        }
-    };
-    struct Value { std::uint64_t count{0}; double sum{0}; };
+
     const std::size_t max_series;
-    std::mutex mutex;
-    std::map<Key, Value, Less> samples;
-    Value overflow;
+    mutable std::shared_mutex index_mutex;
+    std::deque<SeriesNode> nodes;
+    std::map<KeyView, SeriesNode *> index;
+    SeriesNode overflow{"OTHER", "<overflow>", 500};
 };
 
 PrometheusRegistry::PrometheusRegistry(std::size_t max_series)
@@ -86,20 +105,47 @@ void PrometheusRegistry::observe(std::string_view method, std::string_view route
     method = normalized_method(method);
     if (route.empty()) route = "<unmatched>";
     if (status < 100 || status > 599) status = 500;
-    const std::lock_guard lock(impl_->mutex);
-    auto *value = &impl_->overflow;
-    if (route.size() <= 1024 && route != "<overflow>") {
+
+    Impl::SeriesNode *node = &impl_->overflow;
+    if (impl_->max_series > 1 && route.size() <= 1024 && route != "<overflow>") {
         const Impl::KeyView key{method, route, status};
-        auto found = impl_->samples.find(key);
-        if (found != impl_->samples.end()) value = &found->second;
-        else if (impl_->samples.size() < impl_->max_series - 1) {
-            value = &impl_->samples.emplace(
-                Impl::Key{std::string(method), std::string(route), status}, Impl::Value{}).first->second;
+        Impl::SeriesNode *found_node = nullptr;
+        {
+            const std::shared_lock shared_lock(impl_->index_mutex);
+            if (const auto it = impl_->index.find(key); it != impl_->index.end()) {
+                found_node = it->second;
+            } else if (impl_->index.size() == impl_->max_series - 1) {
+                // Series are never removed, so a full index stays full.
+                found_node = &impl_->overflow;
+            }
+        }
+        if (found_node == nullptr) {
+            const std::unique_lock unique_lock(impl_->index_mutex);
+            if (const auto it = impl_->index.find(key); it != impl_->index.end()) {
+                found_node = it->second;
+            } else if (impl_->index.size() < impl_->max_series - 1) {
+                auto &created = impl_->nodes.emplace_back(std::string(method), std::string(route), status);
+                try {
+                    impl_->index.emplace(Impl::KeyView{created.method, created.route, created.status}, &created);
+                } catch (...) {
+                    impl_->nodes.pop_back();
+                    throw;
+                }
+                found_node = &created;
+            }
+        }
+        if (found_node != nullptr) {
+            node = found_node;
         }
     }
-    if (value->count < std::numeric_limits<std::uint64_t>::max()) ++value->count;
-    value->sum = seconds > std::numeric_limits<double>::max() - value->sum
-        ? std::numeric_limits<double>::max() : value->sum + seconds;
+
+    const std::lock_guard value_lock(node->mutex);
+#ifdef KALE_TEST_PROMETHEUS
+    if (test_prometheus_checkpoint != nullptr) test_prometheus_checkpoint(node->route);
+#endif
+    if (node->count < std::numeric_limits<std::uint64_t>::max()) ++node->count;
+    node->sum = seconds > std::numeric_limits<double>::max() - node->sum
+        ? std::numeric_limits<double>::max() : node->sum + seconds;
 }
 
 void PrometheusRegistry::observe(std::string_view method, std::string_view route, HttpStatus status, double seconds) {
@@ -107,14 +153,44 @@ void PrometheusRegistry::observe(std::string_view method, std::string_view route
 }
 
 std::vector<HttpMetricSample> PrometheusRegistry::snapshot() const {
-    const std::lock_guard lock(impl_->mutex);
-    std::vector<HttpMetricSample> result;
-    result.reserve(impl_->samples.size() + (impl_->overflow.count != 0));
-    for (const auto &[key, value] : impl_->samples) {
-        result.push_back({std::get<0>(key), std::get<1>(key), std::get<2>(key), value.count, value.sum});
+    std::vector<const Impl::SeriesNode *> nodes;
+    {
+        const std::shared_lock lock(impl_->index_mutex);
+        nodes.reserve(impl_->index.size());
+        for (const auto &entry : impl_->index) {
+            nodes.push_back(entry.second);
+        }
     }
-    if (impl_->overflow.count != 0)
-        result.push_back({"OTHER", "<overflow>", 500, impl_->overflow.count, impl_->overflow.sum});
+
+    std::vector<HttpMetricSample> result;
+    result.reserve(nodes.size() + 1);
+    for (const auto *node : nodes) {
+        std::uint64_t count = 0;
+        double sum = 0;
+        {
+            const std::lock_guard value_lock(node->mutex);
+#ifdef KALE_TEST_PROMETHEUS
+            if (test_prometheus_checkpoint != nullptr) test_prometheus_checkpoint(node->route);
+#endif
+            count = node->count;
+            sum = node->sum;
+        }
+        result.push_back({node->method, node->route, node->status, count, sum});
+    }
+
+    std::uint64_t overflow_count = 0;
+    double overflow_sum = 0;
+    {
+        const std::lock_guard value_lock(impl_->overflow.mutex);
+#ifdef KALE_TEST_PROMETHEUS
+        if (test_prometheus_checkpoint != nullptr) test_prometheus_checkpoint(impl_->overflow.route);
+#endif
+        overflow_count = impl_->overflow.count;
+        overflow_sum = impl_->overflow.sum;
+    }
+    if (overflow_count != 0) {
+        result.push_back({"OTHER", "<overflow>", 500, overflow_count, overflow_sum});
+    }
     return result;
 }
 

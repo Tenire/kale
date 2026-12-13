@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <fcntl.h>
 #include <iomanip>
@@ -13,14 +14,22 @@
 
 #include "coke/condition.h"
 #include "coke/fileio.h"
+#include "core/path_segments.h"
 #include "kale/core/compress.h"
 #include "kale/http/conditional.h"
 
 namespace kale {
 
+#ifdef KALE_TEST_FILE_CACHE_HASH
+void test_file_cache_before_hash(std::string_view content);
+#endif
+
 namespace {
 
 std::string compute_strong_etag(std::string_view content) {
+#ifdef KALE_TEST_FILE_CACHE_HASH
+    test_file_cache_before_hash(content);
+#endif
     uint64_t hash = 14695981039346656037ULL;
     for (unsigned char byte : content) {
         hash ^= byte;
@@ -61,6 +70,40 @@ size_t entry_total_bytes(const FileCacheEntry &e) noexcept {
     return e.content.size() + e.zstd_content.size() + e.gzip_content.size();
 }
 
+bool has_alias_spelling(std::string_view path) noexcept {
+    return path.starts_with("./") || path.find("//") != std::string_view::npos ||
+           path.find("/./") != std::string_view::npos || path.ends_with("/.");
+}
+
+void canonicalize_path_in_place(std::string &path) noexcept {
+    if (path.empty()) {
+        return;
+    }
+    const size_t prefix = path.front() == '/' ? 1 : 0;
+    const bool trailing_separator = path.back() == '/';
+    size_t write = prefix;
+    std::string_view remaining(path);
+    for (auto part = detail::next_path_segment(remaining); !part.empty();
+         part = detail::next_path_segment(remaining)) {
+        const bool separator = write != prefix;
+        write += separator;
+        if (char *out = path.data() + write; out != part.data()) {
+            if (separator) {
+                out[-1] = '/';
+            }
+            std::memmove(out, part.data(), part.size());
+        }
+        write += part.size();
+    }
+
+    if (write == 0) {
+        path[write++] = '.';
+    } else if (write > prefix && trailing_separator) {
+        path[write++] = '/';
+    }
+    path.resize(write);
+}
+
 } // namespace
 
 class FileCache::Impl {
@@ -72,8 +115,15 @@ public:
     }
 
     std::shared_ptr<const FileCacheEntry> get_resident(const std::string &path_key) {
+        std::string canonical;
+        const bool aliased = has_alias_spelling(path_key);
+        if (aliased) {
+            canonical = path_key;
+            canonicalize_path_in_place(canonical);
+        }
+        const std::string &key = aliased ? canonical : path_key;
         std::lock_guard<std::mutex> lock(mtx_);
-        auto it = map_.find(path_key);
+        auto it = map_.find(key);
         if (it != map_.end()) {
             lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
             return *(it->second);
@@ -88,6 +138,9 @@ public:
         timespec mtime,
         std::string mime_type
     ) {
+        if (has_alias_spelling(path_key)) {
+            canonicalize_path_in_place(path_key);
+        }
         std::unique_lock<std::mutex> lock(mtx_);
 
         auto it = map_.find(path_key);
@@ -144,10 +197,19 @@ public:
                 bytes_read += static_cast<size_t>(res.nbytes);
             }
 
+            if (read_error != 0 || bytes_read != file_size) {
+                lock.lock();
+                state->done = true;
+                state->entry = nullptr;
+                in_flight_.erase(path_key);
+                lock.unlock();
+                state->cond.notify_all();
+                co_return nullptr;
+            }
+
             std::string zstd_buf;
             std::string gzip_buf;
-            if (read_error == 0 && bytes_read == file_size &&
-                config_.precompress &&
+            if (config_.precompress &&
                 file_size >= config_.min_compress_size &&
                 is_compressible_mime(mime_type)) {
                 std::string candidate;
@@ -162,17 +224,8 @@ public:
                 }
             }
 
-            lock.lock();
-
-            if (read_error != 0 || bytes_read != file_size) {
-                state->done = true;
-                state->entry = nullptr;
-                in_flight_.erase(path_key);
-                lock.unlock();
-                state->cond.notify_all();
-                co_return nullptr;
-            }
-
+            // Build the entry, hash ETag, and format HTTP date outside mtx_
+            // so cold loads do not stall concurrent resident hits or other keys.
             auto entry = std::make_shared<FileCacheEntry>();
             entry->path_key = path_key;
             entry->content = std::move(buffer);
@@ -185,6 +238,8 @@ public:
             entry->size = file_size;
 
             const size_t entry_bytes = entry_total_bytes(*entry);
+
+            lock.lock();
 
             while (!lru_list_.empty() && (
                 (config_.capacity > 0 && map_.size() >= config_.capacity) ||
@@ -272,6 +327,14 @@ FileCache::FileCache(FileCacheConfig config)
 FileCache::~FileCache() = default;
 FileCache::FileCache(FileCache &&) noexcept = default;
 FileCache &FileCache::operator=(FileCache &&) noexcept = default;
+
+std::string FileCache::key_for(std::string_view path) {
+    std::string key(path);
+    if (has_alias_spelling(key)) {
+        canonicalize_path_in_place(key);
+    }
+    return key;
+}
 
 std::shared_ptr<const FileCacheEntry> FileCache::get_resident(const std::string &path_key) const {
     return impl_ ? impl_->get_resident(path_key) : nullptr;

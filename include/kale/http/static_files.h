@@ -24,16 +24,18 @@ struct StaticFilesConfig {
     std::string cache_control;
 };
 
+/// Uses a private cache with default settings.
 Handler static_files(std::string root_dir);
 
+/// When enabled, the private cache uses config.cache_config.
 Handler static_files(StaticFilesConfig config);
 
-/**
- * @brief Creates a static file handler borrowing an external FileCache.
- * The cache must outlive the handler and in-flight requests.
- */
+/// The borrowed cache must outlive the handler and in-flight requests.
+/// Caching requires enable_cache and both max_file_size limits to allow the file.
+/// The cache controls compression, capacity, byte budget and mtime checks.
 Handler static_files(StaticFilesConfig config, FileCache &cache);
 
+/// Same policy as the borrowed overload, but retains ownership. Null disables caching.
 Handler static_files(StaticFilesConfig config, std::shared_ptr<FileCache> cache);
 
 struct CachedFileOptions {

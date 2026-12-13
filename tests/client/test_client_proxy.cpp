@@ -5,8 +5,19 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <future>
+#include <map>
+#include <mutex>
 #include <netinet/in.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#include <poll.h>
+#include <cstdio>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -297,6 +308,338 @@ private:
     std::thread server_thread_;
 };
 
+struct GeneratedCert {
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{nullptr, &EVP_PKEY_free};
+    std::unique_ptr<X509, decltype(&X509_free)> cert{nullptr, &X509_free};
+};
+
+inline GeneratedCert make_cert(const char *cn,
+                               const char *san_ext,
+                               X509 *issuer_cert,
+                               EVP_PKEY *issuer_key,
+                               bool is_ca,
+                               int serial_num) {
+    GeneratedCert out;
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> kctx(
+        EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr), &EVP_PKEY_CTX_free);
+    REQUIRE(kctx != nullptr);
+    REQUIRE_EQ(EVP_PKEY_keygen_init(kctx.get()), 1);
+    REQUIRE_EQ(EVP_PKEY_CTX_set_rsa_keygen_bits(kctx.get(), 2048), 1);
+    EVP_PKEY *raw_key = nullptr;
+    REQUIRE_EQ(EVP_PKEY_keygen(kctx.get(), &raw_key), 1);
+    out.key.reset(raw_key);
+
+    out.cert.reset(X509_new());
+    REQUIRE(out.cert != nullptr);
+    X509_set_version(out.cert.get(), 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(out.cert.get()), serial_num);
+    X509_gmtime_adj(X509_getm_notBefore(out.cert.get()), -60);
+    X509_gmtime_adj(X509_getm_notAfter(out.cert.get()), 3600);
+    X509_set_pubkey(out.cert.get(), out.key.get());
+
+    X509_NAME *subj = X509_get_subject_name(out.cert.get());
+    X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char *>(cn), -1, -1, 0);
+    X509_set_issuer_name(out.cert.get(),
+                         issuer_cert ? X509_get_subject_name(issuer_cert) : subj);
+
+    X509V3_CTX v3ctx{};
+    X509V3_set_ctx_nodb(&v3ctx);
+    X509V3_set_ctx(&v3ctx, issuer_cert ? issuer_cert : out.cert.get(), out.cert.get(), nullptr, nullptr, 0);
+
+    if (is_ca) {
+        std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> bc(
+            X509V3_EXT_conf_nid(nullptr, &v3ctx, NID_basic_constraints, const_cast<char *>("critical,CA:TRUE")),
+            &X509_EXTENSION_free);
+        REQUIRE(bc != nullptr);
+        X509_add_ext(out.cert.get(), bc.get(), -1);
+    }
+    if (san_ext && san_ext[0]) {
+        std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> san(
+            X509V3_EXT_conf_nid(nullptr, &v3ctx, NID_subject_alt_name, const_cast<char *>(san_ext)),
+            &X509_EXTENSION_free);
+        REQUIRE(san != nullptr);
+        X509_add_ext(out.cert.get(), san.get(), -1);
+    }
+
+    EVP_PKEY *sign_key = issuer_key ? issuer_key : out.key.get();
+    REQUIRE_GT(X509_sign(out.cert.get(), sign_key, EVP_sha256()), 0);
+    return out;
+}
+
+inline void write_pem_cert(const std::string &path, X509 *cert) {
+    FILE *fp = std::fopen(path.c_str(), "wb");
+    REQUIRE(fp != nullptr);
+    REQUIRE_EQ(PEM_write_X509(fp, cert), 1);
+    std::fclose(fp);
+}
+
+inline void write_pem_key(const std::string &path, EVP_PKEY *key) {
+    FILE *fp = std::fopen(path.c_str(), "wb");
+    REQUIRE(fp != nullptr);
+    REQUIRE_EQ(PEM_write_PrivateKey(fp, key, nullptr, nullptr, 0, nullptr, nullptr), 1);
+    std::fclose(fp);
+}
+
+class TempDirGuard {
+public:
+    explicit TempDirGuard(std::string prefix) {
+        auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        path_ = std::filesystem::temp_directory_path() / (prefix + "_" + std::to_string(now));
+        std::filesystem::create_directories(path_);
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+    std::string file(const std::string &name) const {
+        return (path_ / name).string();
+    }
+private:
+    std::filesystem::path path_;
+};
+
+class RawCountedListener {
+public:
+    RawCountedListener() {
+        listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE_GE(listen_fd_, 0);
+        int opt = 1;
+        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        struct sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_port = 0;
+        ::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr);
+        REQUIRE_EQ(::bind(listen_fd_, reinterpret_cast<struct sockaddr *>(&sin), sizeof(sin)), 0);
+        REQUIRE_EQ(::listen(listen_fd_, 8), 0);
+
+        socklen_t len = sizeof(sin);
+        REQUIRE_EQ(::getsockname(listen_fd_, reinterpret_cast<struct sockaddr *>(&sin), &len), 0);
+        port_ = ntohs(sin.sin_port);
+
+        thread_ = std::thread([this]() {
+            while (!stop_.load()) {
+                struct pollfd pfd{};
+                pfd.fd = listen_fd_;
+                pfd.events = POLLIN;
+                int pr = ::poll(&pfd, 1, 20);
+                if (pr > 0 && (pfd.revents & POLLIN)) {
+                    int conn_fd = ::accept(listen_fd_, nullptr, nullptr);
+                    if (conn_fd >= 0) {
+                        accept_count_.fetch_add(1);
+                        ::close(conn_fd);
+                    }
+                }
+            }
+        });
+    }
+
+    ~RawCountedListener() {
+        stop_.store(true);
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        if (listen_fd_ >= 0) {
+            ::close(listen_fd_);
+        }
+    }
+
+    unsigned short port() const noexcept { return port_; }
+    int accept_count() const noexcept { return accept_count_.load(); }
+
+private:
+    int listen_fd_{-1};
+    unsigned short port_{0};
+    std::atomic<bool> stop_{false};
+    std::atomic<int> accept_count_{0};
+    std::thread thread_;
+};
+
+struct RequestSnapshot {
+    std::string method;
+    std::string body;
+    std::string content_type;
+    std::string content_length;
+    bool has_content_length{false};
+    bool has_content_type{false};
+    bool has_content_encoding{false};
+};
+
+inline RequestSnapshot snapshot_request(kale::Context &ctx) {
+    RequestSnapshot snap;
+    snap.method = std::string(ctx.method_string());
+    snap.body = std::string(ctx.req_body());
+    snap.content_type = ctx.header("Content-Type");
+    snap.content_length = ctx.header("Content-Length");
+    snap.has_content_length = ctx.has_header("Content-Length");
+    snap.has_content_type = ctx.has_header("Content-Type");
+    snap.has_content_encoding = ctx.has_header("Content-Encoding");
+    return snap;
+}
+
+class GatedIncrementalRawServer {
+public:
+    GatedIncrementalRawServer() {
+        listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE_GE(listen_fd_, 0);
+        int opt = 1;
+        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        struct sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_port = 0;
+        ::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr);
+        REQUIRE_EQ(::bind(listen_fd_, reinterpret_cast<struct sockaddr *>(&sin), sizeof(sin)), 0);
+        REQUIRE_EQ(::listen(listen_fd_, 8), 0);
+
+        socklen_t len = sizeof(sin);
+        REQUIRE_EQ(::getsockname(listen_fd_, reinterpret_cast<struct sockaddr *>(&sin), &len), 0);
+        port_ = ntohs(sin.sin_port);
+
+        thread_ = std::thread([this]() { serve(); });
+    }
+
+    ~GatedIncrementalRawServer() {
+        stop_.store(true);
+        release_remaining();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        if (listen_fd_ >= 0) {
+            ::close(listen_fd_);
+        }
+    }
+
+    GatedIncrementalRawServer(const GatedIncrementalRawServer &) = delete;
+    GatedIncrementalRawServer &operator=(const GatedIncrementalRawServer &) = delete;
+
+    unsigned short port() const noexcept { return port_; }
+
+    void release_remaining() {
+        {
+            std::lock_guard<std::mutex> lk(gate_mutex_);
+            gate_open_ = true;
+        }
+        gate_cv_.notify_all();
+    }
+
+private:
+    enum class Kind { Chunked, Fixed, Truncated, CloseDelimited, Head, NotModified, NoContent, Unknown };
+
+    static Kind classify(std::string_view request) {
+        if (request.find("HEAD /head ") != std::string_view::npos) return Kind::Head;
+        if (request.find("GET /not_modified ") != std::string_view::npos) return Kind::NotModified;
+        if (request.find("GET /no_content ") != std::string_view::npos) return Kind::NoContent;
+        if (request.find("GET /chunked ") != std::string_view::npos) return Kind::Chunked;
+        if (request.find("GET /fixed ") != std::string_view::npos) return Kind::Fixed;
+        if (request.find("GET /truncated ") != std::string_view::npos) return Kind::Truncated;
+        if (request.find("GET /close_delimited ") != std::string_view::npos) return Kind::CloseDelimited;
+        return Kind::Unknown;
+    }
+
+    static void send_all(int fd, std::string_view data) {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return;
+            sent += static_cast<size_t>(n);
+        }
+    }
+
+    bool wait_for_release() {
+        std::unique_lock<std::mutex> lk(gate_mutex_);
+        gate_cv_.wait_for(lk, std::chrono::seconds(5),
+                          [this]() { return gate_open_ || stop_.load(); });
+        return gate_open_ && !stop_.load();
+    }
+
+    void serve() {
+        while (!stop_.load()) {
+            struct pollfd pfd{};
+            pfd.fd = listen_fd_;
+            pfd.events = POLLIN;
+            int pr = ::poll(&pfd, 1, 20);
+            if (pr <= 0 || !(pfd.revents & POLLIN)) continue;
+
+            int fd = ::accept(listen_fd_, nullptr, nullptr);
+            if (fd < 0) continue;
+            FdGuard guard(fd);
+
+            struct timeval tv{.tv_sec = 5, .tv_usec = 0};
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+            {
+                std::lock_guard<std::mutex> lk(gate_mutex_);
+                gate_open_ = false;
+            }
+
+            std::string request;
+            char buf[1024];
+            while (request.find("\r\n\r\n") == std::string::npos) {
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (n == 0) break;
+                request.append(buf, static_cast<size_t>(n));
+                if (request.size() > 8192) break;
+            }
+
+            switch (classify(request)) {
+            case Kind::Chunked:
+                send_all(fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                             "Connection: close\r\n\r\n2\r\nAB\r\n");
+                if (wait_for_release()) {
+                    send_all(fd, "2\r\nCD\r\n0\r\n\r\n");
+                }
+                break;
+            case Kind::Fixed:
+                send_all(fd, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n"
+                             "Connection: close\r\n\r\nAB");
+                if (wait_for_release()) {
+                    send_all(fd, "CD");
+                }
+                break;
+            case Kind::CloseDelimited:
+                send_all(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nAB");
+                if (wait_for_release()) {
+                    send_all(fd, "CD");
+                }
+                break;
+            case Kind::Truncated:
+                send_all(fd, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"
+                             "Connection: close\r\n\r\nABCD");
+                break;
+            case Kind::Head:
+                send_all(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n");
+                wait_for_release();
+                break;
+            case Kind::NotModified:
+                send_all(fd, "HTTP/1.1 304 Not Modified\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n");
+                wait_for_release();
+                break;
+            case Kind::NoContent:
+                send_all(fd, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                wait_for_release();
+                break;
+            case Kind::Unknown:
+                break;
+            }
+        }
+    }
+
+    int listen_fd_{-1};
+    unsigned short port_{0};
+    std::atomic<bool> stop_{false};
+    std::mutex gate_mutex_;
+    std::condition_variable gate_cv_;
+    bool gate_open_{false};
+    std::thread thread_;
+};
+
 } // namespace
 
 TEST_SUITE("core") {
@@ -396,6 +739,37 @@ TEST_CASE("HttpClient slow upstream exceeding timeout throws HttpTimeoutError") 
             CHECK_EQ(e.code(), kale::HttpClientError::Code::Timeout);
         }
         CHECK(caught_timeout);
+    }());
+}
+
+TEST_CASE("HttpClient header-only responses reach EOF without applying the body cap to metadata") {
+    GatedIncrementalRawServer server;
+
+    coke::sync_wait([&]() -> coke::Task<void> {
+        kale::HttpClient client;
+        const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+        const struct {
+            const char *method;
+            const char *path;
+            int status;
+            const char *content_length;
+        } cases[] = {
+            {"HEAD", "/head", 200, "2000"},
+            {"GET", "/not_modified", 304, "2000"},
+            {"GET", "/no_content", 204, ""},
+        };
+        for (const auto &test : cases) {
+            auto resp = co_await client.request(test.method, base + test.path)
+                .max_body_bytes(500)
+                .receive_timeout(std::chrono::milliseconds(2000))
+                .send();
+            CHECK_MESSAGE(resp.status() == test.status, test.path);
+            CHECK_MESSAGE(resp.header("Content-Length") == test.content_length, test.path);
+            // The peer is still open: EOF must come from response framing, not a FIN.
+            auto eof = co_await resp.read_chunk();
+            CHECK_MESSAGE(!eof.has_value(), test.path);
+            server.release_remaining();
+        }
     }());
 }
 
@@ -1269,6 +1643,426 @@ TEST_CASE("HttpClient cancellation distinguishes observer wake and buffer cleari
             CHECK_EQ(e.code(), kale::HttpClientError::Code::Aborted);
         }
         CHECK(caught_abort);
+    }());
+}
+
+TEST_CASE("M2: send_owned() captures builder state across destruction, moves large payload, and preserves lvalue send()") {
+    TestServer server;
+    server.server().POST("/echo", [](kale::Context &ctx) {
+        ctx.string(std::string(ctx.req_body()));
+    });
+
+    coke::sync_wait([&]() -> coke::Task<void> {
+        kale::HttpClient client;
+
+        auto lazy_task = client.post(server.url("/echo"))
+            .body("owned_lazy_payload")
+            .send_owned();
+        auto resp1 = co_await std::move(lazy_task);
+        CHECK_EQ(resp1.status(), 200);
+        CHECK_EQ(co_await resp1.read_body(), "owned_lazy_payload");
+
+        std::string large_payload(1024 * 1024, 'M');
+        auto large_task = client.post(server.url("/echo"))
+            .body(std::move(large_payload))
+            .send_owned();
+        CHECK(large_payload.empty());
+        auto resp2 = co_await std::move(large_task);
+        CHECK_EQ(resp2.status(), 200);
+        std::string echoed = co_await resp2.read_body();
+        CHECK_EQ(echoed.size(), 1024 * 1024);
+        CHECK_EQ(echoed[0], 'M');
+        CHECK_EQ(echoed.back(), 'M');
+
+        auto reusable_req = client.post(server.url("/echo")).body("reusable_body");
+        CHECK_EQ(reusable_req.body_data(), "reusable_body");
+
+        auto r_a = co_await reusable_req.send();
+        CHECK_EQ(r_a.status(), 200);
+        CHECK_EQ(co_await r_a.read_body(), "reusable_body");
+        CHECK_EQ(reusable_req.body_data(), "reusable_body");
+
+        auto r_b = co_await reusable_req.send();
+        CHECK_EQ(r_b.status(), 200);
+        CHECK_EQ(co_await r_b.read_body(), "reusable_body");
+        CHECK_EQ(reusable_req.body_data(), "reusable_body");
+    }());
+}
+
+TEST_CASE("M2: send_owned() preserves moved request body across 307 redirect") {
+    TestServer server;
+    server.server().POST("/redir_307", [](kale::Context &ctx) {
+        ctx.redirect("/echo_307", 307);
+    });
+    server.server().POST("/echo_307", [](kale::Context &ctx) {
+        ctx.string(std::string(ctx.req_body()));
+    });
+
+    coke::sync_wait([&]() -> coke::Task<void> {
+        kale::HttpClient client;
+        std::string payload(65536, 'R');
+        auto task = client.post(server.url("/redir_307"))
+            .body(std::move(payload))
+            .follow_redirects(2)
+            .send_owned();
+        CHECK(payload.empty());
+
+        auto resp = co_await std::move(task);
+        CHECK_EQ(resp.status(), 200);
+        std::string body = co_await resp.read_body();
+        CHECK_EQ(body.size(), 65536);
+        CHECK_EQ(body.front(), 'R');
+        CHECK_EQ(body.back(), 'R');
+    }());
+}
+
+TEST_CASE("M3a: explicit TLS verification accepts matching cert and rejects wrong SAN or untrusted self-signed") {
+    TempDirGuard tmp("kale_m3a_certs");
+    auto ca = make_cert("Kale Test CA", nullptr, nullptr, nullptr, true, 1);
+    auto good_srv = make_cert("127.0.0.1", "IP:127.0.0.1,DNS:localhost", ca.cert.get(), ca.key.get(), false, 2);
+    auto bad_san_srv = make_cert("wrong.example.com", "DNS:wrong.example.com", ca.cert.get(), ca.key.get(), false, 3);
+    auto self_signed = make_cert("127.0.0.1", "IP:127.0.0.1", nullptr, nullptr, false, 4);
+
+    std::string ca_pem = tmp.file("ca.pem");
+    std::string good_cert = tmp.file("good.crt");
+    std::string good_key = tmp.file("good.key");
+    std::string bad_san_cert = tmp.file("bad_san.crt");
+    std::string bad_san_key = tmp.file("bad_san.key");
+    std::string self_cert = tmp.file("self.crt");
+    std::string self_key = tmp.file("self.key");
+
+    write_pem_cert(ca_pem, ca.cert.get());
+    write_pem_cert(good_cert, good_srv.cert.get());
+    write_pem_key(good_key, good_srv.key.get());
+    write_pem_cert(bad_san_cert, bad_san_srv.cert.get());
+    write_pem_key(bad_san_key, bad_san_srv.key.get());
+    write_pem_cert(self_cert, self_signed.cert.get());
+    write_pem_key(self_key, self_signed.key.get());
+
+    auto start_tls_server = [](const std::string &cert_file, const std::string &key_file) {
+        kale::HttpServerParams params;
+        params.logger = kale::Logger::off();
+        auto srv = std::make_unique<kale::HttpServer>(params);
+        srv->GET("/tls_ok", [](kale::Context &ctx) {
+            ctx.string("tls_verified");
+        });
+        REQUIRE_EQ(srv->start(AF_INET, "127.0.0.1", 0, cert_file.c_str(), key_file.c_str()), 0);
+        return srv;
+    };
+
+    auto srv_good = start_tls_server(good_cert, good_key);
+    auto srv_bad_san = start_tls_server(bad_san_cert, bad_san_key);
+    auto srv_self = start_tls_server(self_cert, self_key);
+
+    coke::sync_wait([&]() -> coke::Task<void> {
+        kale::HttpClient client;
+        kale::HttpTlsOptions tls_opts;
+        tls_opts.verify_peer = true;
+        tls_opts.verify_hostname = true;
+        tls_opts.ca_file = ca_pem;
+        tls_opts.use_default_ca_paths = false;
+
+        auto resp_ok = co_await client.get("https://127.0.0.1:" + std::to_string(srv_good->listen_port()) + "/tls_ok")
+            .tls(tls_opts)
+            .send();
+        CHECK_EQ(resp_ok.status(), 200);
+        CHECK_EQ(co_await resp_ok.read_body(), "tls_verified");
+
+        bool caught_bad_san = false;
+        try {
+            co_await client.get("https://127.0.0.1:" + std::to_string(srv_bad_san->listen_port()) + "/tls_ok")
+                .tls(tls_opts)
+                .send();
+        } catch (const kale::HttpClientError &e) {
+            caught_bad_san = true;
+            CHECK_EQ(e.code(), kale::HttpClientError::Code::TlsError);
+        }
+        CHECK(caught_bad_san);
+
+        bool caught_self = false;
+        try {
+            co_await client.get("https://127.0.0.1:" + std::to_string(srv_self->listen_port()) + "/tls_ok")
+                .tls(tls_opts)
+                .send();
+        } catch (const kale::HttpClientError &e) {
+            caught_self = true;
+            CHECK_EQ(e.code(), kale::HttpClientError::Code::TlsError);
+        }
+        CHECK(caught_self);
+    }());
+
+    srv_good->stop();
+    srv_bad_san->stop();
+    srv_self->stop();
+}
+
+TEST_CASE("M3b: endpoint policy enforces pre-connect SSRF checks on direct requests and 302 redirects") {
+    TestServer allowed_server;
+    allowed_server.server().GET("/ok", [](kale::Context &ctx) {
+        ctx.string("allowed_ok");
+    });
+
+    RawCountedListener denied_listener;
+
+    allowed_server.server().GET("/redir_denied", [&](kale::Context &ctx) {
+        ctx.redirect("http://127.0.0.1:" + std::to_string(denied_listener.port()) + "/secret", 302);
+    });
+
+    auto policy = [denied_port = denied_listener.port()](const struct sockaddr *addr, socklen_t) -> bool {
+        if (addr->sa_family == AF_INET) {
+            const auto *sin = reinterpret_cast<const struct sockaddr_in *>(addr);
+            return ntohs(sin->sin_port) != denied_port;
+        }
+        return true;
+    };
+
+    coke::sync_wait([&]() -> coke::Task<void> {
+        kale::HttpClientOptions opts;
+        opts.endpoint_policy = policy;
+        kale::HttpClient client(opts);
+
+        auto resp = co_await client.get(allowed_server.url("/ok")).send();
+        CHECK_EQ(resp.status(), 200);
+        CHECK_EQ(co_await resp.read_body(), "allowed_ok");
+
+        bool caught_direct = false;
+        try {
+            co_await client.get("http://127.0.0.1:" + std::to_string(denied_listener.port()) + "/secret").send();
+        } catch (const kale::HttpClientError &e) {
+            caught_direct = true;
+            CHECK_EQ(e.code(), kale::HttpClientError::Code::ConnectError);
+        }
+        CHECK(caught_direct);
+        CHECK_EQ(denied_listener.accept_count(), 0);
+
+        bool caught_redir = false;
+        try {
+            co_await client.get(allowed_server.url("/redir_denied"))
+                .follow_redirects(3)
+                .send();
+        } catch (const kale::HttpClientError &e) {
+            caught_redir = true;
+            CHECK_EQ(e.code(), kale::HttpClientError::Code::ConnectError);
+        }
+        CHECK(caught_redir);
+        CHECK_EQ(denied_listener.accept_count(), 0);
+    }());
+}
+
+TEST_CASE("HttpClient 301/302/303 rewrite POST to bodyless GET without stale body headers") {
+    TestServer server;
+    const std::string payload = "post_payload_must_not_leak";
+
+    std::map<int, RequestSnapshot> first_hops;
+    std::map<int, RequestSnapshot> rewritten_hops;
+
+    for (int status : {301, 302, 303}) {
+        std::string from = "/rewrite/" + std::to_string(status);
+        std::string to = "/rewritten/" + std::to_string(status);
+        server.server().POST(from, [&, status, to](kale::Context &ctx) {
+            first_hops[status] = snapshot_request(ctx);
+            ctx.redirect(to, status);
+        });
+        server.server().GET(to, [&, status](kale::Context &ctx) {
+            rewritten_hops[status] = snapshot_request(ctx);
+            ctx.string("rewritten");
+        });
+    }
+
+    coke::sync_wait([&]() -> coke::Task<void> {
+        kale::HttpClient client;
+        for (int status : {301, 302, 303}) {
+            auto resp = co_await client.post(server.url("/rewrite/" + std::to_string(status)))
+                .body(payload)
+                .header("Content-Type", "text/plain")
+                .header("Content-Length", std::to_string(payload.size()))
+                .header("Content-Encoding", "identity")
+                .follow_redirects(1)
+                .send();
+            CHECK_EQ(resp.status(), 200);
+            CHECK_EQ(co_await resp.read_body(), "rewritten");
+
+            const auto &first = first_hops[status];
+            CHECK_EQ(first.method, "POST");
+            CHECK_EQ(first.body, payload);
+            CHECK(first.has_content_length);
+            CHECK_EQ(first.content_length, std::to_string(payload.size()));
+            CHECK(first.has_content_type);
+            CHECK_EQ(first.content_type, "text/plain");
+            CHECK(first.has_content_encoding);
+
+            const auto &rewritten = rewritten_hops[status];
+            CHECK_EQ(rewritten.method, "GET");
+            CHECK(rewritten.body.empty());
+            CHECK_FALSE(rewritten.has_content_length);
+            CHECK_FALSE(rewritten.has_content_type);
+            CHECK_FALSE(rewritten.has_content_encoding);
+        }
+    }());
+}
+
+TEST_CASE("HttpClient 307/308 preserve POST method, body and body headers") {
+    TestServer server;
+    const std::string payload = "post_payload_must_be_replayed";
+
+    std::map<int, RequestSnapshot> replayed_hops;
+
+    for (int status : {307, 308}) {
+        std::string from = "/preserve/" + std::to_string(status);
+        std::string to = "/replay/" + std::to_string(status);
+        server.server().POST(from, [status, to](kale::Context &ctx) {
+            ctx.redirect(to, status);
+        });
+        server.server().POST(to, [&, status](kale::Context &ctx) {
+            replayed_hops[status] = snapshot_request(ctx);
+            ctx.string(std::string(ctx.req_body()));
+        });
+    }
+
+    coke::sync_wait([&]() -> coke::Task<void> {
+        kale::HttpClient client;
+        for (int status : {307, 308}) {
+            auto resp = co_await client.post(server.url("/preserve/" + std::to_string(status)))
+                .body(payload)
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Length", std::to_string(payload.size()))
+                .header("Content-Encoding", "identity")
+                .follow_redirects(1)
+                .send();
+            CHECK_EQ(resp.status(), 200);
+            CHECK_EQ(co_await resp.read_body(), payload);
+
+            const auto &replayed = replayed_hops[status];
+            CHECK_EQ(replayed.method, "POST");
+            CHECK_EQ(replayed.body, payload);
+            CHECK(replayed.has_content_length);
+            CHECK_EQ(replayed.content_length, std::to_string(payload.size()));
+            CHECK(replayed.has_content_type);
+            CHECK_EQ(replayed.content_type, "application/octet-stream");
+            CHECK(replayed.has_content_encoding);
+        }
+    }());
+}
+
+TEST_CASE("HttpClient resolves relative ../ and ./ redirect Locations with query") {
+    TestServer server;
+
+    struct ResolutionHit {
+        std::string raw_uri;
+        std::string query;
+    };
+    std::map<std::string, ResolutionHit> hits;
+
+    server.server().GET("/rel/nested/dir/start", [](kale::Context &ctx) {
+        ctx.redirect("../target?from=up", 302);
+    });
+    server.server().GET("/rel/nested/target", [&](kale::Context &ctx) {
+        hits["parent"].raw_uri = std::string(ctx.raw_uri());
+        hits["parent"].query = ctx.query("from");
+        ctx.string("parent");
+    });
+    server.server().GET("/rel/nested/dir/peer", [](kale::Context &ctx) {
+        ctx.redirect("./sibling?step=dot", 302);
+    });
+    server.server().GET("/rel/nested/dir/sibling", [&](kale::Context &ctx) {
+        hits["child"].raw_uri = std::string(ctx.raw_uri());
+        hits["child"].query = ctx.query("step");
+        ctx.string("child");
+    });
+
+    coke::sync_wait([&]() -> coke::Task<void> {
+        kale::HttpClient client;
+
+        auto parent = co_await client.get(server.url("/rel/nested/dir/start"))
+            .follow_redirects(1)
+            .send();
+        CHECK_EQ(parent.status(), 200);
+        CHECK_EQ(co_await parent.read_body(), "parent");
+        CHECK_EQ(hits["parent"].raw_uri, "/rel/nested/target?from=up");
+        CHECK_EQ(hits["parent"].query, "up");
+
+        auto child = co_await client.get(server.url("/rel/nested/dir/peer"))
+            .follow_redirects(1)
+            .send();
+        CHECK_EQ(child.status(), 200);
+        CHECK_EQ(co_await child.read_body(), "child");
+        CHECK_EQ(hits["child"].raw_uri, "/rel/nested/dir/sibling?step=dot");
+        CHECK_EQ(hits["child"].query, "dot");
+    }());
+}
+
+TEST_CASE("M3c: incremental read_chunk delivers the first piece before remaining data and detects truncation") {
+    GatedIncrementalRawServer server;
+
+    coke::sync_wait([&]() -> coke::Task<void> {
+        kale::HttpClient client;
+        const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+
+        for (const char *path : {"/chunked", "/fixed"}) {
+            auto resp = co_await client.get(base + path)
+                .receive_timeout(std::chrono::milliseconds(2000))
+                .send();
+            CHECK_EQ(resp.status(), 200);
+
+            std::string first_piece;
+            while (first_piece.size() < 2) {
+                auto chunk = co_await resp.read_chunk();
+                REQUIRE(chunk.has_value());
+                first_piece.append(*chunk);
+            }
+            CHECK_EQ(first_piece, "AB");
+            server.release_remaining();
+
+            std::string second_piece;
+            while (second_piece.size() < 2) {
+                auto chunk = co_await resp.read_chunk();
+                REQUIRE(chunk.has_value());
+                second_piece.append(*chunk);
+            }
+            CHECK_EQ(second_piece, "CD");
+
+            auto eof = co_await resp.read_chunk();
+            CHECK_FALSE(eof.has_value());
+        }
+
+        bool caught_truncated = false;
+        try {
+            auto resp = co_await client.get(base + "/truncated")
+                .receive_timeout(std::chrono::milliseconds(2000))
+                .send();
+            co_await resp.read_body();
+        } catch (const kale::HttpTimeoutError &) {
+            FAIL("close before Content-Length must not surface as a receive timeout");
+        } catch (const kale::HttpClientError &e) {
+            caught_truncated = true;
+            CHECK_FALSE(e.is_timeout());
+        }
+        CHECK(caught_truncated);
+
+        auto close_resp = co_await client.get(base + "/close_delimited")
+            .receive_timeout(std::chrono::milliseconds(2000))
+            .send();
+        CHECK_EQ(close_resp.status(), 200);
+
+        std::string close_first_piece;
+        while (close_first_piece.size() < 2) {
+            auto chunk = co_await close_resp.read_chunk();
+            REQUIRE(chunk.has_value());
+            close_first_piece.append(*chunk);
+        }
+        CHECK_EQ(close_first_piece, "AB");
+        server.release_remaining();
+
+        std::string close_second_piece;
+        while (close_second_piece.size() < 2) {
+            auto chunk = co_await close_resp.read_chunk();
+            REQUIRE(chunk.has_value());
+            close_second_piece.append(*chunk);
+        }
+        CHECK_EQ(close_second_piece, "CD");
+
+        auto close_eof = co_await close_resp.read_chunk();
+        CHECK_FALSE(close_eof.has_value());
     }());
 }
 

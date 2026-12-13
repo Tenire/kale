@@ -1,5 +1,6 @@
 #include "kale/core/http_util.h"
 #include "core/http_text.h"
+#include "core/path_segments.h"
 
 #include <algorithm>
 #include <utility>
@@ -218,29 +219,9 @@ std::string PathUtil::clean_path(std::string_view path) {
     }
 
     const bool rooted = (path.front() == '/');
-    const size_t n = path.size();
-
-    if (rooted && path.find_first_not_of('/') == std::string_view::npos) {
-        return "/";
-    }
-
     std::vector<std::string_view> segments;
-    size_t i = 0;
-    while (i < n) {
-        while (i < n && path[i] == '/') {
-            ++i;
-        }
-        if (i >= n) {
-            break;
-        }
-        size_t start = i;
-        while (i < n && path[i] != '/') {
-            ++i;
-        }
-        std::string_view seg = path.substr(start, i - start);
-        if (seg == ".") {
-            continue;
-        } else if (seg == "..") {
+    for (auto seg = detail::next_path_segment(path); !seg.empty(); seg = detail::next_path_segment(path)) {
+        if (seg == "..") {
             if (!segments.empty() && segments.back() != "..") {
                 segments.pop_back();
             } else if (!rooted) {

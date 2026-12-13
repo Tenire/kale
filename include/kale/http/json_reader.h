@@ -9,11 +9,13 @@
 #include <concepts>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -502,6 +504,50 @@ struct JsonReader {
         }
     }
 
+    template <typename Callback>
+    void for_each_member(const Handle &h, Callback &&cb) const {
+        if (!h.is_valid() || !is_object(h)) {
+            return;
+        }
+        const auto &n = h.node();
+        const auto end_it = n.end();
+        for (auto it = n.begin(); it != end_it; ++it) {
+            std::string key;
+            if constexpr (requires { it->key(); }) {
+                key = std::string(it->key());
+            } else if constexpr (requires { it.key(); }) {
+                key = std::string(it.key());
+            } else if constexpr (requires { it->first; }) {
+                key = std::string(it->first);
+            } else {
+                static_assert(!sizeof(J), "JSON type does not support object key extraction during iteration");
+            }
+
+            if constexpr (requires { it.key(); it.value(); }) {
+                decltype(auto) val = it.value();
+                if constexpr (std::is_lvalue_reference_v<decltype(val)>) {
+                    cb(std::move(key), Handle{val});
+                } else {
+                    cb(std::move(key), Handle{std::move(val)});
+                }
+            } else if constexpr (requires { it->first; it->second; }) {
+                decltype(auto) val = it->second;
+                if constexpr (std::is_lvalue_reference_v<decltype(val)>) {
+                    cb(std::move(key), Handle{val});
+                } else {
+                    cb(std::move(key), Handle{std::move(val)});
+                }
+            } else {
+                decltype(auto) val = *it;
+                if constexpr (std::is_lvalue_reference_v<decltype(val)>) {
+                    cb(std::move(key), Handle{val});
+                } else {
+                    cb(std::move(key), Handle{std::move(val)});
+                }
+            }
+        }
+    }
+
     J to_json(const Handle &h) const {
         return h.is_valid() ? h.node() : J{};
     }
@@ -577,6 +623,41 @@ inline void extract_numeric(const JsonNumber &num, std::string_view path, T &tar
         }
     }
 }
+
+template <typename T>
+struct is_string_map : std::false_type {};
+
+template <typename V, typename Compare, typename Alloc>
+struct is_string_map<std::map<std::string, V, Compare, Alloc>> : std::true_type {
+    using mapped_type = V;
+};
+
+template <typename V, typename Hash, typename KeyEqual, typename Alloc>
+struct is_string_map<std::unordered_map<std::string, V, Hash, KeyEqual, Alloc>> : std::true_type {
+    using mapped_type = V;
+};
+
+template <typename T>
+inline constexpr bool is_string_map_v = is_string_map<std::remove_cvref_t<T>>::value;
+
+namespace json_reader_internal {
+
+inline std::string format_map_key_path(std::string_view parent_path, std::string_view key) {
+    std::string out;
+    out.reserve(parent_path.size() + key.size() + 4);
+    out.append(parent_path);
+    out.append("[\"");
+    for (char ch : key) {
+        if (ch == '\\' || ch == '"') {
+            out.push_back('\\');
+        }
+        out.push_back(ch);
+    }
+    out.append("\"]");
+    return out;
+}
+
+} // namespace json_reader_internal
 
 template <typename T, typename J>
 void bind_value(const JsonReader<J> &reader,
@@ -794,6 +875,24 @@ void bind_value(const JsonReader<J> &reader,
             bind_value<ElemT, J>(reader, elem_handle, elem_path, item);
             target.push_back(std::move(item));
         }
+    } else if constexpr (is_string_map_v<T>) {
+        static_assert(requires(const JsonReader<J> &r, const typename JsonReader<J>::Handle &h) {
+            r.for_each_member(h, [](std::string, const typename JsonReader<J>::Handle &) {});
+        }, "JsonReader<J> must implement for_each_member(handle, callback) to bind map fields");
+
+        using MappedT = typename is_string_map<T>::mapped_type;
+        if (!reader.is_object(handle)) {
+            throw JsonBindError(std::string(path), "object", "value is not an object");
+        }
+        target.clear();
+        reader.for_each_member(handle, [&](std::string key, const typename JsonReader<J>::Handle &val_handle) {
+            std::string entry_path = json_reader_internal::format_map_key_path(path, key);
+            auto [it, inserted] = target.try_emplace(std::move(key));
+            if (!inserted) {
+                throw JsonBindError(std::move(entry_path), "unique key", "duplicate object key in JSON");
+            }
+            bind_value<MappedT, J>(reader, val_handle, entry_path, it->second);
+        });
     } else if constexpr (HasKaleFields<T>) {
         if (!reader.is_object(handle)) {
             throw JsonBindError(std::string(path), "object", "value is not an object");
@@ -836,8 +935,47 @@ DTO bind_json(std::string_view body) {
     }
 
     DTO dto{};
-    bind_dto_fields<DTO, J>(reader, root, "", dto);
+    if constexpr (is_string_map_v<DTO>) {
+        bind_value<DTO, J>(reader, root, "", dto);
+    } else {
+        bind_dto_fields<DTO, J>(reader, root, "", dto);
+    }
     return dto;
+}
+
+template <typename DTO, typename J>
+DTO bind_json_object(const J &object) {
+    static_assert(!is_string_view_v<DTO>,
+                  "DTO type cannot be std::string_view; parsed JSON does not outlive bind_json_object()");
+    static_assert(!std::is_pointer_v<DTO>,
+                  "Pointer types are prohibited as DTO fields; use owning types like std::string instead");
+
+    JsonReader<J> reader;
+    auto bind_with_root = [&](const typename JsonReader<J>::Handle &root) -> DTO {
+        if (!reader.is_object(root)) {
+            throw JsonBindError("_root", "object", "root JSON value must be an object");
+        }
+
+        if constexpr (PreservesDuplicateKeys<J>) {
+            check_duplicate_keys_dom(object, "");
+        }
+
+        DTO dto{};
+        if constexpr (is_string_map_v<DTO>) {
+            bind_value<DTO, J>(reader, root, "", dto);
+        } else {
+            bind_dto_fields<DTO, J>(reader, root, "", dto);
+        }
+        return dto;
+    };
+
+    if constexpr (std::constructible_from<typename JsonReader<J>::Handle, const J &>) {
+        typename JsonReader<J>::Handle root{object};
+        return bind_with_root(root);
+    } else {
+        reader.doc = object;
+        return bind_with_root(reader.root());
+    }
 }
 
 template <typename DTO, typename J = Json>

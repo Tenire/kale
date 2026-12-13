@@ -7,15 +7,18 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <netinet/in.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "coke/http/http_client.h"
@@ -33,6 +36,12 @@
 #include "kale/middleware/rate_limiter.h"
 #include "workflow/HttpUtil.h"
 #include "workflow/WFTaskFactory.h"
+
+// Supply this executable's PrometheusRegistry definitions before the linker
+// searches libkale_http. The normal library has no checkpoint or test dependency.
+#define KALE_TEST_PROMETHEUS
+#include "middleware/prometheus.cpp"
+#undef KALE_TEST_PROMETHEUS
 
 namespace {
 using namespace std::chrono_literals;
@@ -83,6 +92,30 @@ public:
     }
     kale::HttpServer server;
 };
+constexpr auto prometheus_test_deadline = std::chrono::seconds(5);
+
+struct PrometheusPause {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::string_view route;
+    bool entered{false};
+    bool released{false};
+    bool expired{false};
+};
+
+PrometheusPause prometheus_pause;
+
+void prometheus_test_checkpoint(std::string_view route) {
+    if (route != prometheus_pause.route) return;
+    std::unique_lock lock(prometheus_pause.mutex);
+    prometheus_pause.entered = true;
+    prometheus_pause.cv.notify_all();
+    if (!prometheus_pause.cv.wait_for(lock, prometheus_test_deadline,
+                                      [] { return prometheus_pause.released; })) {
+        prometheus_pause.expired = true;
+    }
+}
+
 std::uint64_t total(const kale::PrometheusRegistry &registry) {
     std::uint64_t count = 0;
     for (const auto &sample : registry.snapshot()) count += sample.requests;
@@ -332,6 +365,315 @@ TEST_CASE("metrics record real HTTP route patterns, statuses and exceptions with
         CHECK(std::isfinite(sample.duration_seconds));
         CHECK_GE(sample.duration_seconds, 0);
     }
+}
+
+TEST_CASE("concurrent observe on existing series and HTTP automatic replies progress during active scrapes") {
+    kale::PrometheusRegistry registry(4096);
+    for (int i = 0; i < 2000; ++i) {
+        registry.observe("GET", "/series-" + std::to_string(i), 200, 0.25);
+    }
+    registry.observe("GET", "/series-b", 200, 0.25);
+
+    Server server;
+    server.server.use(kale::prometheus_metrics(registry));
+    server.server.GET("/auto", []() { return "ok"; });
+    server.server.GET("/metrics", kale::prometheus_exporter(registry));
+    server.start();
+    CHECK_EQ(server.get("/auto").status, 200);
+
+    // Bound the serialization work so Valgrind's slow event loop is not starved.
+    constexpr std::size_t kScrapeBudget = 8;
+    std::atomic<std::size_t> scrapes{0};
+    std::atomic<bool> scrape_consistent{true};
+    std::barrier start(3);
+
+    std::jthread scraper([&](std::stop_token token) {
+        start.arrive_and_wait();
+        while (!token.stop_requested() &&
+               scrapes.load(std::memory_order_relaxed) < kScrapeBudget) {
+            const auto samples = registry.snapshot();
+            for (const auto &sample : samples) {
+                if (sample.route != "/auto" &&
+                    sample.duration_seconds != static_cast<double>(sample.requests) * 0.25) {
+                    scrape_consistent.store(false, std::memory_order_relaxed);
+                }
+            }
+            const auto text = registry.serialize();
+            if (text.find("# TYPE http_requests_total counter") == std::string::npos) {
+                scrape_consistent.store(false, std::memory_order_relaxed);
+            }
+            scrapes.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+
+    std::jthread other_series_writer([&] {
+        start.arrive_and_wait();
+        for (int i = 0; i < 1000; ++i) {
+            registry.observe("POST", "/series-a-" + std::to_string(i % 200), 201, 0.25);
+        }
+    });
+
+    std::jthread existing_series_b_writer([&] {
+        start.arrive_and_wait();
+        for (int i = 0; i < 2000; ++i) {
+            registry.observe("GET", "/series-b", 200, 0.25);
+        }
+    });
+
+    for (int i = 0; i < 25; ++i) {
+        const auto reply = server.get("/auto");
+        CHECK_EQ(reply.status, 200);
+        CHECK_EQ(reply.body, "ok");
+    }
+
+    other_series_writer.join();
+    existing_series_b_writer.join();
+    scraper.join();
+
+    CHECK(scrape_consistent.load());
+    CHECK_GE(scrapes.load(), 1);
+    const auto final_samples = registry.snapshot();
+    const auto *series_b = find_sample(final_samples, "/series-b", 200);
+    REQUIRE(series_b);
+    CHECK_EQ(series_b->requests, 2001);
+    CHECK_EQ(series_b->duration_seconds, 2001 * 0.25);
+    const auto *auto_sample = find_sample(final_samples, "/auto", 200);
+    REQUIRE(auto_sample);
+    CHECK_EQ(auto_sample->requests, 26);
+}
+
+TEST_CASE("concurrent admission enforces max_series, max_series=1, and overflow accounting") {
+    {
+        kale::PrometheusRegistry only_overflow(1);
+        constexpr int kThreads = 6;
+        constexpr int kPerThread = 50;
+        std::barrier start(kThreads);
+        std::vector<std::thread> workers;
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t] {
+                start.arrive_and_wait();
+                for (int i = 0; i < kPerThread; ++i) {
+                    only_overflow.observe("GET", "/only-" + std::to_string(t) + "-" + std::to_string(i), 200, 0.25);
+                }
+            });
+        }
+        for (auto &w : workers) w.join();
+        const auto samples = only_overflow.snapshot();
+        REQUIRE_EQ(samples.size(), 1);
+        CHECK_EQ(samples[0].method, "OTHER");
+        CHECK_EQ(samples[0].route, "<overflow>");
+        CHECK_EQ(samples[0].status, 500);
+        CHECK_EQ(samples[0].requests, kThreads * kPerThread);
+        CHECK_EQ(samples[0].duration_seconds, static_cast<double>(kThreads * kPerThread) * 0.25);
+    }
+
+    {
+        constexpr std::size_t kMaxSeries = 64;
+        constexpr int kThreads = 8;
+        constexpr int kRoutesPerThread = 32;
+        kale::PrometheusRegistry registry(kMaxSeries);
+        std::barrier start(kThreads);
+        std::vector<std::thread> workers;
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t] {
+                start.arrive_and_wait();
+                for (int r = 0; r < kRoutesPerThread; ++r) {
+                    registry.observe("GET", "/r-" + std::to_string(t) + "-" + std::to_string(r), 200, 0.25);
+                    registry.observe("GET", "/shared-" + std::to_string(r % 4), 200, 0.25);
+                }
+            });
+        }
+        for (auto &w : workers) w.join();
+
+        const auto samples = registry.snapshot();
+        REQUIRE_EQ(samples.size(), kMaxSeries);
+        const auto *overflow = find_sample(samples, "<overflow>", 500);
+        REQUIRE(overflow);
+        std::size_t non_overflow = 0;
+        std::uint64_t total_requests = 0;
+        double total_duration = 0;
+        for (const auto &s : samples) {
+            if (s.route != "<overflow>") ++non_overflow;
+            CHECK_EQ(s.duration_seconds, static_cast<double>(s.requests) * 0.25);
+            total_requests += s.requests;
+            total_duration += s.duration_seconds;
+        }
+        CHECK_EQ(non_overflow, kMaxSeries - 1);
+        const std::uint64_t expected_total = static_cast<std::uint64_t>(kThreads) * kRoutesPerThread * 2;
+        CHECK_EQ(total_requests, expected_total);
+        CHECK_EQ(total_duration, static_cast<double>(expected_total) * 0.25);
+    }
+}
+
+TEST_CASE("multi-threaded writes preserve exact 0.25 sums without torn pairs") {
+    constexpr int kWriters = 8;
+    constexpr int kReaders = 2;
+    constexpr int kIterations = 1500;
+    constexpr int kWritesPerRound = 50;
+    constexpr int kRounds = kIterations / kWritesPerRound;
+    static_assert(kRounds * kWritesPerRound == kIterations);
+    kale::PrometheusRegistry registry(16);
+    std::atomic<bool> consistent{true};
+    std::atomic<bool> saw_nonempty{false};
+    std::barrier round_sync(kWriters + kReaders);
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < kReaders; ++r) {
+        readers.emplace_back([&] {
+            for (int round = 0; round < kRounds; ++round) {
+                const auto samples = registry.snapshot();
+                if (!samples.empty()) {
+                    saw_nonempty.store(true, std::memory_order_relaxed);
+                }
+                for (const auto &sample : samples) {
+                    if (sample.duration_seconds != static_cast<double>(sample.requests) * 0.25) {
+                        consistent.store(false, std::memory_order_relaxed);
+                    }
+                }
+                round_sync.arrive_and_wait();
+            }
+        });
+    }
+
+    std::vector<std::thread> writers;
+    for (int w = 0; w < kWriters; ++w) {
+        writers.emplace_back([&, w] {
+            for (int round = 0; round < kRounds; ++round) {
+                const int base = round * kWritesPerRound;
+                for (int j = 0; j < kWritesPerRound; ++j) {
+                    const int i = base + j;
+                    registry.observe("GET", "/hot-" + std::to_string(i % 4), 200, 0.25);
+                    if (w == 0 && i % 10 == 0) {
+                        registry.observe("POST", "<overflow>", 500, 0.25);
+                    }
+                }
+                round_sync.arrive_and_wait();
+            }
+        });
+    }
+
+    for (auto &w : writers) w.join();
+    for (auto &r : readers) r.join();
+
+    CHECK(consistent.load());
+    CHECK(saw_nonempty.load());
+    const auto samples = registry.snapshot();
+    for (int k = 0; k < 4; ++k) {
+        const auto *s = find_sample(samples, "/hot-" + std::to_string(k), 200);
+        REQUIRE(s);
+        const std::uint64_t expected = static_cast<std::uint64_t>(kWriters) * (kIterations / 4);
+        CHECK_EQ(s->requests, expected);
+        CHECK_EQ(s->duration_seconds, static_cast<double>(expected) * 0.25);
+    }
+    const auto *ov = find_sample(samples, "<overflow>", 500);
+    REQUIRE(ov);
+    CHECK_EQ(ov->requests, kIterations / 10);
+    CHECK_EQ(ov->duration_seconds, static_cast<double>(kIterations / 10) * 0.25);
+}
+
+TEST_CASE("paused series value lock leaves unrelated HTTP metrics observable") {
+    kale::PrometheusRegistry registry(16);
+    Server server;
+    server.server.use(kale::prometheus_metrics(registry));
+    server.server.GET("/other", [] { return "other"; });
+    server.start();
+
+    const auto warm = server.get("/other");
+    REQUIRE_EQ(warm.status, 200);
+    REQUIRE_EQ(warm.body, "other");
+    registry.observe("GET", "/paused", 200, 0.5);
+
+    auto run_paused = [&](auto operation) {
+        {
+            std::lock_guard lock(prometheus_pause.mutex);
+            prometheus_pause.route = "/paused";
+            prometheus_pause.entered = prometheus_pause.released = prometheus_pause.expired = false;
+        }
+        auto paused = std::async(std::launch::async, [&, operation = std::move(operation)]() mutable {
+            struct CheckpointGuard {
+                ~CheckpointGuard() { kale::set_prometheus_test_checkpoint(nullptr); }
+            } guard;
+            kale::set_prometheus_test_checkpoint(&prometheus_test_checkpoint);
+            operation();
+        });
+        bool entered;
+        {
+            std::unique_lock lock(prometheus_pause.mutex);
+            entered = prometheus_pause.cv.wait_for(lock, prometheus_test_deadline,
+                                                   [] { return prometheus_pause.entered; });
+        }
+        std::future<Reply> other;
+        if (entered) {
+            other = std::async(std::launch::async, [&] { return server.get("/other"); });
+        }
+        const bool other_ready =
+            entered && other.wait_for(prometheus_test_deadline) == std::future_status::ready;
+        bool stayed_paused;
+        {
+            std::lock_guard lock(prometheus_pause.mutex);
+            stayed_paused = prometheus_pause.entered && !prometheus_pause.expired;
+            prometheus_pause.released = true;
+        }
+        prometheus_pause.cv.notify_all();
+
+        paused.get();
+        REQUIRE_MESSAGE(entered, "Paused series never reached the value-lock checkpoint");
+        REQUIRE_MESSAGE(stayed_paused, "Paused series escaped before the test released it");
+        REQUIRE_MESSAGE(other_ready, "Unrelated HTTP GET did not complete while the series lock was held");
+        const auto reply = other.get();
+        CHECK_EQ(reply.state, 0);
+        CHECK_EQ(reply.status, 200);
+        CHECK_EQ(reply.body, "other");
+    };
+
+    SUBCASE("snapshot copies a paused series while /other completes") {
+        run_paused([&] { (void)registry.snapshot(); });
+
+        const auto samples = registry.snapshot();
+        const auto *other = find_sample(samples, "/other", 200);
+        REQUIRE(other);
+        CHECK_EQ(other->requests, 2);
+        const auto *paused = find_sample(samples, "/paused", 200);
+        REQUIRE(paused);
+        CHECK_EQ(paused->requests, 1);
+        CHECK_EQ(paused->duration_seconds, 0.5);
+        CHECK_EQ(total(registry), 3);
+    }
+
+    SUBCASE("observe updates a paused series while /other completes") {
+        run_paused([&] { registry.observe("GET", "/paused", 200, 0.25); });
+
+        const auto samples = registry.snapshot();
+        const auto *other = find_sample(samples, "/other", 200);
+        REQUIRE(other);
+        CHECK_EQ(other->requests, 2);
+        const auto *paused = find_sample(samples, "/paused", 200);
+        REQUIRE(paused);
+        CHECK_EQ(paused->requests, 2);
+        CHECK_EQ(paused->duration_seconds, 0.75);
+        CHECK_EQ(total(registry), 4);
+    }
+}
+
+TEST_CASE("exporter escaping and schema parity") {
+    kale::PrometheusRegistry registry(8);
+    registry.observe("GET", "/plain", 200, 0.5);
+    registry.observe("CUSTOM", std::string("/esc\"") + "\\" + "\n", 418, 1.25);
+
+    const std::string expected =
+        "# HELP http_requests_total Completed downstream HTTP requests.\n"
+        "# TYPE http_requests_total counter\n"
+        "# HELP http_request_duration_seconds Downstream request duration in seconds.\n"
+        "# TYPE http_request_duration_seconds summary\n"
+        "http_requests_total{method=\"GET\",route=\"/plain\",status=\"200\"} 1\n"
+        "http_request_duration_seconds_count{method=\"GET\",route=\"/plain\",status=\"200\"} 1\n"
+        "http_request_duration_seconds_sum{method=\"GET\",route=\"/plain\",status=\"200\"} 0.5\n"
+        "http_requests_total{method=\"OTHER\",route=\"/esc\\\"\\\\\\n\",status=\"418\"} 1\n"
+        "http_request_duration_seconds_count{method=\"OTHER\",route=\"/esc\\\"\\\\\\n\",status=\"418\"} 1\n"
+        "http_request_duration_seconds_sum{method=\"OTHER\",route=\"/esc\\\"\\\\\\n\",status=\"418\"} 1.25\n";
+
+    CHECK_EQ(registry.serialize(), expected);
 }
 
 TEST_CASE("readiness is application-owned, can flip and hides callback exceptions") {
